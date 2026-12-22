@@ -15,8 +15,9 @@ internal enum CameraShaderSource {
     };
 
     struct FrameWarpUniforms {
-        float2 shiftPixels;
-        float breathingScale;
+        float4 hRow0;
+        float4 hRow1;
+        float4 hRow2;
         float frameIndex;
         float evWeightBias;
         uint deghostEnabled;
@@ -27,19 +28,35 @@ internal enum CameraShaderSource {
         return dot(c, float3(0.2126f, 0.7152f, 0.0722f));
     }
 
-    static inline float3 sampleWarpedBilinear(
-        texture2d<float, access::read> tex,
+    static inline float2 projectHomography(
         float2 targetCoord,
-        float2 shiftPixels,
-        float breathingScale
+        constant FrameWarpUniforms &u
+    ) {
+        float3 p = float3(targetCoord, 1.0f);
+        float3 srcH = float3(
+            dot(u.hRow0.xyz, p),
+            dot(u.hRow1.xyz, p),
+            dot(u.hRow2.xyz, p)
+        );
+        return srcH.xy / max(srcH.z, 1e-5f);
+    }
+
+    static inline bool isInTextureBounds(
+        float2 coord,
+        texture2d<float, access::read> tex
+    ) {
+        float maxX = max(float(tex.get_width()) - 1.0f, 0.0f);
+        float maxY = max(float(tex.get_height()) - 1.0f, 0.0f);
+        return coord.x >= 0.0f && coord.x <= maxX && coord.y >= 0.0f && coord.y <= maxY;
+    }
+
+    static inline float3 sampleBilinearCoord(
+        texture2d<float, access::read> tex,
+        float2 srcCoord
     ) {
         float w = float(tex.get_width());
         float h = float(tex.get_height());
-        float2 center = float2(w * 0.5f, h * 0.5f);
-        float invScale = 1.0f / max(breathingScale, 0.85f);
-        float2 p = (targetCoord - center) * invScale + center - shiftPixels;
-
-        p = clamp(p, float2(0.0f), float2(w - 1.001f, h - 1.001f));
+        float2 p = clamp(srcCoord, float2(0.0f), float2(max(w - 1.001f, 0.0f), max(h - 1.001f, 0.0f)));
         int2 p0 = int2(floor(p));
         float2 f = p - float2(p0);
         int2 p1 = min(p0 + int2(1, 1), int2(int(w) - 1, int(h) - 1));
@@ -50,6 +67,15 @@ internal enum CameraShaderSource {
         float3 c11 = tex.read(uint2(p1.x, p1.y)).rgb;
 
         return mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y);
+    }
+
+    static inline float3 sampleHomographyBilinear(
+        texture2d<float, access::read> tex,
+        float2 targetCoord,
+        constant FrameWarpUniforms &u
+    ) {
+        float2 src = projectHomography(targetCoord, u);
+        return sampleBilinearCoord(tex, src);
     }
 
     static inline float4 cubicWeights(float x) {
@@ -85,6 +111,43 @@ internal enum CameraShaderSource {
             sum += row * wy[j + 1];
         }
         return clamp(sum, 0.0f, 1.0f);
+    }
+
+    static inline float3 sampleHomographyBicubic(
+        texture2d<float, access::read> tex,
+        float2 targetCoord,
+        constant FrameWarpUniforms &u
+    ) {
+        float2 src = projectHomography(targetCoord, u);
+        return sampleBicubic(tex, src);
+    }
+
+    static inline float3 readClampedRGB(
+        texture2d<float, access::read> tex,
+        int2 coord
+    ) {
+        int w = int(tex.get_width());
+        int h = int(tex.get_height());
+        int2 c = int2(clamp(coord.x, 0, w - 1), clamp(coord.y, 0, h - 1));
+        return tex.read(uint2(c.x, c.y)).rgb;
+    }
+
+    static inline float3 readNormalizedBaseRGB(
+        texture2d<float, access::read> baseTex,
+        int2 coord
+    ) {
+        int w = int(baseTex.get_width());
+        int h = int(baseTex.get_height());
+        int2 c = int2(clamp(coord.x, 0, w - 1), clamp(coord.y, 0, h - 1));
+        float4 v = baseTex.read(uint2(c.x, c.y));
+        return v.rgb / max(v.a, 1e-5f);
+    }
+
+    static inline float wellExposedWeight(float3 c) {
+        float wr = exp(-pow(c.r - 0.50f, 2.0f) / 0.11f);
+        float wg = exp(-pow(c.g - 0.50f, 2.0f) / 0.11f);
+        float wb = exp(-pow(c.b - 0.50f, 2.0f) / 0.11f);
+        return wr * wg * wb;
     }
 
     kernel void viewfinderMonitorKernel(
@@ -140,7 +203,7 @@ internal enum CameraShaderSource {
     ) {
         if (gid.x >= nextAccumTex.get_width() || gid.y >= nextAccumTex.get_height()) { return; }
 
-        float3 sample = sampleWarpedBilinear(frameTex, float2(gid), u.shiftPixels, 1.0f);
+        float3 sample = sampleHomographyBilinear(frameTex, float2(gid), u);
         float idx = max(u.frameIndex, 1.0f);
         float3 prevSum = (idx <= 1.0f) ? float3(0.0f) : prevAccumTex.read(gid).rgb;
         float3 nextSum = prevSum + sample;
@@ -159,7 +222,7 @@ internal enum CameraShaderSource {
     ) {
         if (gid.x >= nextAccumTex.get_width() || gid.y >= nextAccumTex.get_height()) { return; }
 
-        float3 sample = sampleWarpedBilinear(frameTex, float2(gid), u.shiftPixels, 1.0f);
+        float3 sample = sampleHomographyBilinear(frameTex, float2(gid), u);
         float idx = max(u.frameIndex, 1.0f);
         if (idx <= 1.0f) {
             nextAccumTex.write(float4(sample, 1.0f), gid);
@@ -222,10 +285,11 @@ internal enum CameraShaderSource {
         outTex.write(float4(clamp(medianRGB, 0.0f, 1.0f), 1.0f), gid);
     }
 
-    kernel void exposureBracketAccumulateKernel(
-        texture2d<float, access::read> frameTex [[texture(0)]],
-        texture2d<float, access::read> prevAccumTex [[texture(1)]],
-        texture2d<float, access::write> nextAccumTex [[texture(2)]],
+    kernel void exposureBracketReferenceHDRKernel(
+        texture2d<float, access::read> refFrameTex [[texture(0)]],
+        texture2d<float, access::read> curFrameTex [[texture(1)]],
+        texture2d<float, access::read> prevAccumTex [[texture(2)]],
+        texture2d<float, access::write> nextAccumTex [[texture(3)]],
         constant FrameWarpUniforms &u [[buffer(0)]],
         uint2 gid [[thread_position_in_grid]]
     ) {
@@ -233,61 +297,195 @@ internal enum CameraShaderSource {
         uint h = nextAccumTex.get_height();
         if (gid.x >= w || gid.y >= h) { return; }
 
+        int2 ipos = int2(gid);
+        float3 refRGB = refFrameTex.read(gid).rgb;
+        if (u.frameIndex <= 1.0f) {
+            nextAccumTex.write(float4(refRGB, 1.0f), gid);
+            return;
+        }
+
+        float4 prev = prevAccumTex.read(gid);
         float2 pos = float2(gid);
-        float3 c = sampleWarpedBilinear(frameTex, pos, u.shiftPixels, 1.0f);
-        float3 left = sampleWarpedBilinear(frameTex, pos + float2(-1.0f, 0.0f), u.shiftPixels, 1.0f);
-        float3 right = sampleWarpedBilinear(frameTex, pos + float2(1.0f, 0.0f), u.shiftPixels, 1.0f);
-        float3 up = sampleWarpedBilinear(frameTex, pos + float2(0.0f, -1.0f), u.shiftPixels, 1.0f);
-        float3 down = sampleWarpedBilinear(frameTex, pos + float2(0.0f, 1.0f), u.shiftPixels, 1.0f);
+        float2 srcCoord = projectHomography(pos, u);
+        if (!isInTextureBounds(srcCoord, curFrameTex)) {
+            nextAccumTex.write(prev, gid);
+            return;
+        }
 
-        float lap = abs(4.0f * luminance(c) - luminance(left) - luminance(right) - luminance(up) - luminance(down));
-        float meanCh = (c.r + c.g + c.b) / 3.0f;
-        float sat = sqrt(((c.r - meanCh) * (c.r - meanCh) + (c.g - meanCh) * (c.g - meanCh) + (c.b - meanCh) * (c.b - meanCh)) / 3.0f);
-        float wellR = exp(-pow(c.r - 0.52f, 2.0f) / 0.09f);
-        float wellG = exp(-pow(c.g - 0.52f, 2.0f) / 0.09f);
-        float wellB = exp(-pow(c.b - 0.52f, 2.0f) / 0.09f);
-        float wellExp = wellR * wellG * wellB;
+        float3 curRGB = sampleBicubic(curFrameTex, srcCoord);
+        float refLuma = luminance(refRGB);
+        float curLuma = luminance(curRGB);
+        float refMax = max(refRGB.r, max(refRGB.g, refRGB.b));
+        float curMax = max(curRGB.r, max(curRGB.g, curRGB.b));
 
-        float weight = max((0.15f + lap * 2.2f) * (0.2f + sat) * wellExp, 1e-4f);
-        float4 prev = (u.frameIndex <= 1.0f) ? float4(0.0f) : prevAccumTex.read(gid);
-        nextAccumTex.write(float4(prev.rgb + c * weight, prev.a + weight), gid);
+        // Local structural gradients for anti-ghosting validation
+        float refL = luminance(readClampedRGB(refFrameTex, ipos + int2(-1, 0)));
+        float refR = luminance(readClampedRGB(refFrameTex, ipos + int2( 1, 0)));
+        float refU = luminance(readClampedRGB(refFrameTex, ipos + int2( 0,-1)));
+        float refD = luminance(readClampedRGB(refFrameTex, ipos + int2( 0, 1)));
+        float2 refGrad = float2(refR - refL, refD - refU);
+
+        float curL = luminance(sampleHomographyBilinear(curFrameTex, pos + float2(-1.0f, 0.0f), u));
+        float curR = luminance(sampleHomographyBilinear(curFrameTex, pos + float2( 1.0f, 0.0f), u));
+        float curU = luminance(sampleHomographyBilinear(curFrameTex, pos + float2( 0.0f,-1.0f), u));
+        float curD = luminance(sampleHomographyBilinear(curFrameTex, pos + float2( 0.0f, 1.0f), u));
+        float2 curGrad = float2(curR - curL, curD - curU);
+
+        float refGradMag = length(refGrad);
+        float curGradMag = length(curGrad);
+
+        float structMatch = 1.0f;
+        if (curGradMag > 0.04f && refGradMag > 0.015f) {
+            float cosSim = dot(refGrad, curGrad) / (refGradMag * curGradMag);
+            structMatch = smoothstep(-0.15f, 0.45f, cosSim);
+        }
+
+        float curWellExp = wellExposedWeight(curRGB);
+        float curLap = abs(4.0f * curLuma - curL - curR - curU - curD);
+        float weight = 0.0f;
+
+        if (u.evWeightBias < -0.1f) {
+            // Dark highlight-recovery frame: contribute ONLY where anchor approaches highlight clipping
+            if (refMax > 0.72f) {
+                float highlightMask = smoothstep(0.72f, 0.90f, refMax);
+                float unclippedStructure = 1.0f - smoothstep(0.92f, 0.995f, curMax);
+                float ghostConsistency = (curLuma <= refLuma * 1.18f + 0.05f) ? 1.0f : 0.0f;
+                float detailBoost = 1.0f + clamp(curLap * 3.5f, 0.0f, 1.5f);
+                weight = 6.5f * highlightMask * unclippedStructure * (0.35f + 0.65f * curWellExp) * detailBoost * structMatch * ghostConsistency;
+            }
+        } else if (u.evWeightBias > 0.1f) {
+            // Bright shadow-lift frame: contribute ONLY in deep shadows with structural agreement
+            if (refLuma < 0.34f) {
+                float shadowMask = 1.0f - smoothstep(0.14f, 0.34f, refLuma);
+                float unclippedCur = 1.0f - smoothstep(0.92f, 0.995f, curMax);
+                float ghostConsistency = (curLuma >= refLuma * 0.85f - 0.02f) ? 1.0f : 0.0f;
+                float movingEdgeGuard = 1.0f;
+                if (refLuma > 0.12f && refGradMag < 0.012f && curGradMag > 0.18f) {
+                    movingEdgeGuard = 1.0f - smoothstep(0.18f, 0.35f, curGradMag);
+                }
+                float detailBoost = 1.0f + clamp(curLap * 3.5f, 0.0f, 1.5f);
+                weight = 6.5f * shadowMask * unclippedCur * (0.35f + 0.65f * curWellExp) * detailBoost * structMatch * ghostConsistency * movingEdgeGuard;
+            }
+        } else {
+            // Neutral EV fallback: Mertens exposure-contrast fusion gated by anchor alignment consistency
+            float meanCh = (curRGB.r + curRGB.g + curRGB.b) / 3.0f;
+            float sat = sqrt(((curRGB.r - meanCh) * (curRGB.r - meanCh)
+                            + (curRGB.g - meanCh) * (curRGB.g - meanCh)
+                            + (curRGB.b - meanCh) * (curRGB.b - meanCh)) / 3.0f);
+            float diff = length(curRGB - refRGB);
+            float alignConsistency = 1.0f - smoothstep(0.08f, 0.25f, diff);
+            weight = (0.15f + curLap * 2.2f) * (0.20f + sat) * curWellExp * alignConsistency * structMatch;
+        }
+
+        nextAccumTex.write(float4(prev.rgb + curRGB * weight, prev.a + weight), gid);
     }
 
-    kernel void focusStackAccumulateKernel(
+    kernel void focusStackWinnerKernel(
         texture2d<float, access::read> frameTex [[texture(0)]],
-        texture2d<float, access::read> prevAccumTex [[texture(1)]],
-        texture2d<float, access::write> nextAccumTex [[texture(2)]],
+        texture2d<float, access::read> prevBestTex [[texture(1)]],
+        texture2d<float, access::read> prevBaseTex [[texture(2)]],
+        texture2d<float, access::write> nextBestTex [[texture(3)]],
+        texture2d<float, access::write> nextBaseTex [[texture(4)]],
         constant FrameWarpUniforms &u [[buffer(0)]],
         uint2 gid [[thread_position_in_grid]]
     ) {
-        uint w = nextAccumTex.get_width();
-        uint h = nextAccumTex.get_height();
+        uint w = nextBestTex.get_width();
+        uint h = nextBestTex.get_height();
         if (gid.x >= w || gid.y >= h) { return; }
 
         float2 pos = float2(gid);
-        float3 center = sampleWarpedBilinear(frameTex, pos, u.shiftPixels, u.breathingScale);
+        float2 srcCenter = projectHomography(pos, u);
+        bool inBounds = isInTextureBounds(srcCenter, frameTex);
+        float3 curRGB = sampleBicubic(frameTex, srcCenter);
 
-        float yc = luminance(center);
-        float fineLap = abs(
-            4.0f * yc
-            - luminance(sampleWarpedBilinear(frameTex, pos + float2(-1, 0), u.shiftPixels, u.breathingScale))
-            - luminance(sampleWarpedBilinear(frameTex, pos + float2( 1, 0), u.shiftPixels, u.breathingScale))
-            - luminance(sampleWarpedBilinear(frameTex, pos + float2(0, -1), u.shiftPixels, u.breathingScale))
-            - luminance(sampleWarpedBilinear(frameTex, pos + float2(0,  1), u.shiftPixels, u.breathingScale))
-        );
+        float patch[5][5];
+        for (int dy = -2; dy <= 2; ++dy) {
+            for (int dx = -2; dx <= 2; ++dx) {
+                patch[dy + 2][dx + 2] = luminance(
+                    sampleHomographyBilinear(frameTex, pos + float2(float(dx), float(dy)), u)
+                );
+            }
+        }
+
+        float weightedEnergy = 0.0f;
+        for (int cy = 1; cy <= 3; ++cy) {
+            for (int cx = 1; cx <= 3; ++cx) {
+                float gx = (patch[cy - 1][cx + 1] + 2.0f * patch[cy][cx + 1] + patch[cy + 1][cx + 1])
+                         - (patch[cy - 1][cx - 1] + 2.0f * patch[cy][cx - 1] + patch[cy + 1][cx - 1]);
+                float gy = (patch[cy + 1][cx - 1] + 2.0f * patch[cy + 1][cx] + patch[cy + 1][cx + 1])
+                         - (patch[cy - 1][cx - 1] + 2.0f * patch[cy - 1][cx] + patch[cy - 1][cx + 1]);
+                float tenengrad = sqrt(gx * gx + gy * gy) * 0.25f;
+                float fineLap = abs(
+                    4.0f * patch[cy][cx]
+                    - patch[cy][cx - 1] - patch[cy][cx + 1]
+                    - patch[cy - 1][cx] - patch[cy + 1][cx]
+                );
+                int dist = abs(cx - 2) + abs(cy - 2);
+                float tapW = (dist == 0) ? 4.0f : ((dist == 1) ? 2.0f : 1.0f);
+                weightedEnergy += tapW * (tenengrad * 0.55f + fineLap * 0.45f);
+            }
+        }
+
         float wideLap = abs(
-            4.0f * yc
-            - luminance(sampleWarpedBilinear(frameTex, pos + float2(-3, 0), u.shiftPixels, u.breathingScale))
-            - luminance(sampleWarpedBilinear(frameTex, pos + float2( 3, 0), u.shiftPixels, u.breathingScale))
-            - luminance(sampleWarpedBilinear(frameTex, pos + float2(0, -3), u.shiftPixels, u.breathingScale))
-            - luminance(sampleWarpedBilinear(frameTex, pos + float2(0,  3), u.shiftPixels, u.breathingScale))
+            4.0f * patch[2][2]
+            - patch[2][0] - patch[2][4]
+            - patch[0][2] - patch[4][2]
         );
+        float energy = (weightedEnergy / 16.0f) * 0.72f + wideLap * 0.28f;
 
-        float energy = fineLap * 0.65f + wideLap * 0.35f + 0.002f;
-        float sharpnessWeight = pow(energy * 24.0f, 4.5f) + 1e-4f;
+        if (u.frameIndex <= 1.0f) {
+            float baseW = pow(energy * 18.0f + 0.05f, 3.0f);
+            nextBestTex.write(float4(curRGB, energy), gid);
+            nextBaseTex.write(float4(curRGB * baseW, baseW), gid);
+            return;
+        }
 
-        float4 prev = (u.frameIndex <= 1.0f) ? float4(0.0f) : prevAccumTex.read(gid);
-        nextAccumTex.write(float4(prev.rgb + center * sharpnessWeight, prev.a + sharpnessWeight), gid);
+        float4 prevBest = prevBestTex.read(gid);
+        float4 prevBase = prevBaseTex.read(gid);
+
+        if (!inBounds) {
+            nextBestTex.write(prevBest, gid);
+            nextBaseTex.write(prevBase, gid);
+            return;
+        }
+
+        float4 nextBest = (energy > prevBest.a) ? float4(curRGB, energy) : prevBest;
+        float baseW = pow(energy * 18.0f + 0.05f, 3.0f);
+        nextBestTex.write(nextBest, gid);
+        nextBaseTex.write(float4(prevBase.rgb + curRGB * baseW, prevBase.a + baseW), gid);
+    }
+
+    kernel void focusStackFinalizeKernel(
+        texture2d<float, access::read> bestSharpTex [[texture(0)]],
+        texture2d<float, access::read> smoothBaseTex [[texture(1)]],
+        texture2d<float, access::write> out16Tex [[texture(2)]],
+        uint2 gid [[thread_position_in_grid]]
+    ) {
+        if (gid.x >= out16Tex.get_width() || gid.y >= out16Tex.get_height()) { return; }
+
+        int2 ipos = int2(gid);
+        float4 bestSample = bestSharpTex.read(gid);
+        float3 bestRGB = bestSample.rgb;
+        float bestEnergy = bestSample.a;
+
+        float3 bestLow = float3(0.0f);
+        float3 smoothLow = float3(0.0f);
+        for (int dy = -1; dy <= 1; ++dy) {
+            for (int dx = -1; dx <= 1; ++dx) {
+                int dist = abs(dx) + abs(dy);
+                float w = (dist == 0) ? 0.25f : ((dist == 1) ? 0.125f : 0.0625f);
+                int2 c = ipos + int2(dx, dy);
+                bestLow += readClampedRGB(bestSharpTex, c) * w;
+                smoothLow += readNormalizedBaseRGB(smoothBaseTex, c) * w;
+            }
+        }
+
+        float3 highFreqDetail = bestRGB - bestLow;
+        float smoothBlend = mix(0.70f, 0.20f, smoothstep(0.05f, 0.28f, bestEnergy));
+        float3 mergedBase = mix(bestLow, smoothLow, smoothBlend);
+        float3 result = clamp(mergedBase + highFreqDetail, 0.0f, 1.0f);
+
+        out16Tex.write(float4(result, 1.0f), gid);
     }
 
     kernel void pixelShiftAccumulateKernel(
@@ -304,7 +502,6 @@ internal enum CameraShaderSource {
 
         float scale = max(u.outputScale, 1.0f);
         float2 refSrcCoord = (float2(gid) + 0.5f) / scale - 0.5f;
-        float2 curSrcCoord = refSrcCoord - u.shiftPixels;
 
         float3 refRGB = sampleBicubic(refFrameTex, refSrcCoord);
         if (u.frameIndex <= 1.0f) {
@@ -312,7 +509,13 @@ internal enum CameraShaderSource {
             return;
         }
 
-        float3 curRGB = sampleBicubic(curFrameTex, curSrcCoord);
+        float2 curSrcCoord = projectHomography(refSrcCoord, u);
+        if (!isInTextureBounds(curSrcCoord, curFrameTex)) {
+            nextAccumTex.write(prevAccumTex.read(gid), gid);
+            return;
+        }
+
+        float3 curRGB = sampleHomographyBicubic(curFrameTex, refSrcCoord, u);
 
         float2 fracDist = fract(curSrcCoord) - 0.5f;
         float kernelWeight = exp(-dot(fracDist, fracDist) * 2.2f);

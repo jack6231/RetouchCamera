@@ -2,23 +2,31 @@ import RetouchImaging
 import SwiftUI
 import UIKit
 
-/// 专业相机暗色阳极氧化机身视觉规范
+/// 专业相机哑光碳黑 + 暖琥珀视觉规范（Halide + Blackmagic 风格）
 internal enum CameraTheme {
-    internal static let bodyBackground: Color = Color(red: 0.04, green: 0.045, blue: 0.055)
-    internal static let deckBackground: Color = Color(red: 0.075, green: 0.082, blue: 0.098)
+    internal static let bodyBackground: Color = Color(red: 0.027, green: 0.031, blue: 0.039)
+    internal static let deckBackground: Color = Color(red: 0.047, green: 0.051, blue: 0.067)
     internal static let cardBackground: Color = Color(red: 0.12, green: 0.13, blue: 0.155)
     internal static let amberAccent: Color = Color(red: 0.96, green: 0.65, blue: 0.14)
     internal static let levelGreen: Color = Color(red: 0.20, green: 0.84, blue: 0.36)
     internal static let alertRed: Color = Color(red: 1.0, green: 0.27, blue: 0.23)
     internal static let subtleStroke: Color = Color.white.opacity(0.12)
     internal static let secondaryText: Color = Color.white.opacity(0.62)
+    internal static let surfaceFill: Color = Color.white.opacity(0.075)
+    internal static let surfaceStrong: Color = Color.white.opacity(0.13)
+    internal static let amberSurface: Color = Color(red: 0.96, green: 0.65, blue: 0.14).opacity(0.16)
+    internal static let glassBackground: Color = Color(red: 0.055, green: 0.060, blue: 0.078).opacity(0.90)
 
     internal static func lightTick() {
         UISelectionFeedbackGenerator().selectionChanged()
     }
+
+    internal static func detentTick() {
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+    }
 }
 
-/// 取景器右上角实时三通道 RGB + 亮度迷你直方图（复用 RetouchImaging.Histogram）
+/// 取景器实时三通道 RGB + 亮度紧凑直方图（76×26，右侧 2.5pt 红色高光溢出警示条）
 internal struct LiveHistogramMiniView: View {
     internal let histogram: Histogram
     internal let clippedRatio: Float
@@ -28,55 +36,91 @@ internal struct LiveHistogramMiniView: View {
         self.clippedRatio = clippedRatio
     }
 
+    private var isClipping: Bool {
+        clippedRatio > 0.005
+    }
+
     internal var body: some View {
-        ZStack(alignment: .topTrailing) {
+        ZStack(alignment: .trailing) {
             Canvas { context, size in
                 let bins = max(histogram.bins, 2)
-                let stepX = size.width / CGFloat(bins - 1)
+                let drawWidth = isClipping ? max(size.width - 3.0, 1.0) : size.width
+                let drawSize = CGSize(width: drawWidth, height: size.height)
 
-                func channelPath(_ values: [Float]) -> Path {
-                    var path = Path()
-                    guard values.count == bins else { return path }
-                    path.move(to: CGPoint(x: 0, y: size.height))
-                    for i in 0..<bins {
-                        let h = CGFloat(min(max(values[i], 0), 1)) * (size.height - 3)
-                        path.addLine(to: CGPoint(x: CGFloat(i) * stepX, y: size.height - h))
-                    }
-                    path.addLine(to: CGPoint(x: size.width, y: size.height))
-                    path.closeSubpath()
-                    return path
-                }
+                let redFill = Self.channelFillPath(values: histogram.shared.red, bins: bins, size: drawSize)
+                let greenFill = Self.channelFillPath(values: histogram.shared.green, bins: bins, size: drawSize)
+                let blueFill = Self.channelFillPath(values: histogram.shared.blue, bins: bins, size: drawSize)
 
-                context.fill(channelPath(histogram.shared.red), with: .color(Color.red.opacity(0.42)))
-                context.fill(channelPath(histogram.shared.green), with: .color(Color.green.opacity(0.42)))
-                context.fill(channelPath(histogram.shared.blue), with: .color(Color.blue.opacity(0.45)))
+                context.fill(redFill, with: .color(Color.red.opacity(0.32)))
+                context.fill(greenFill, with: .color(Color.green.opacity(0.30)))
+                context.fill(blueFill, with: .color(Color.blue.opacity(0.35)))
 
-                var lumaStroke = Path()
-                if histogram.luminance.count == bins {
-                    for i in 0..<bins {
-                        let pt = CGPoint(
-                            x: CGFloat(i) * stepX,
-                            y: size.height - CGFloat(min(max(histogram.luminance[i], 0), 1)) * (size.height - 3)
-                        )
-                        if i == 0 { lumaStroke.move(to: pt) } else { lumaStroke.addLine(to: pt) }
-                    }
-                }
-                context.stroke(lumaStroke, with: .color(Color.white.opacity(0.85)), lineWidth: 1.0)
+                context.stroke(
+                    Self.channelCurvePath(values: histogram.shared.red, bins: bins, size: drawSize),
+                    with: .color(Color.red.opacity(0.75)),
+                    lineWidth: 0.75
+                )
+                context.stroke(
+                    Self.channelCurvePath(values: histogram.shared.green, bins: bins, size: drawSize),
+                    with: .color(Color.green.opacity(0.75)),
+                    lineWidth: 0.75
+                )
+                context.stroke(
+                    Self.channelCurvePath(values: histogram.shared.blue, bins: bins, size: drawSize),
+                    with: .color(Color.blue.opacity(0.80)),
+                    lineWidth: 0.75
+                )
+                context.stroke(
+                    Self.channelCurvePath(values: histogram.luminance, bins: bins, size: drawSize),
+                    with: .color(Color.white.opacity(0.92)),
+                    lineWidth: 1.05
+                )
             }
-            .frame(width: 82, height: 32)
-            .background(Color.black.opacity(0.65))
-            .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 5, style: .continuous)
-                    .stroke(clippedRatio > 0.005 ? CameraTheme.alertRed : CameraTheme.subtleStroke, lineWidth: 1)
-            )
 
-            if clippedRatio > 0.005 {
-                Circle()
+            if isClipping {
+                Rectangle()
                     .fill(CameraTheme.alertRed)
-                    .frame(width: 6, height: 6)
-                    .padding(3)
+                    .frame(width: 2.5)
             }
         }
+        .frame(width: 76, height: 26)
+        .background(CameraTheme.glassBackground)
+        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .stroke(isClipping ? CameraTheme.alertRed.opacity(0.75) : CameraTheme.subtleStroke, lineWidth: 0.8)
+        )
+    }
+
+    private static func channelFillPath(values: [Float], bins: Int, size: CGSize) -> Path {
+        var path = Path()
+        guard values.count == bins else { return path }
+        let stepX = size.width / CGFloat(bins - 1)
+        let usableHeight = max(size.height - 2.5, 1.0)
+        path.move(to: CGPoint(x: 0, y: size.height))
+        for i in 0..<bins {
+            let clamped = CGFloat(min(max(values[i], 0), 1))
+            path.addLine(to: CGPoint(x: CGFloat(i) * stepX, y: size.height - clamped * usableHeight))
+        }
+        path.addLine(to: CGPoint(x: size.width, y: size.height))
+        path.closeSubpath()
+        return path
+    }
+
+    private static func channelCurvePath(values: [Float], bins: Int, size: CGSize) -> Path {
+        var path = Path()
+        guard values.count == bins else { return path }
+        let stepX = size.width / CGFloat(bins - 1)
+        let usableHeight = max(size.height - 2.5, 1.0)
+        for i in 0..<bins {
+            let clamped = CGFloat(min(max(values[i], 0), 1))
+            let pt = CGPoint(x: CGFloat(i) * stepX, y: size.height - clamped * usableHeight)
+            if i == 0 {
+                path.move(to: pt)
+            } else {
+                path.addLine(to: pt)
+            }
+        }
+        return path
     }
 }

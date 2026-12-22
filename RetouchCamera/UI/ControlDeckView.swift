@@ -1,664 +1,455 @@
 import SwiftUI
 
-/// 手动拨盘当前激活的参数页签
-internal enum ActiveDialTab: String, CaseIterable, Identifiable {
+/// 底部精密刻度拨盘当前激活的参数类型
+internal enum ActiveDialKind: String, CaseIterable, Identifiable {
     case shutter
     case iso
-    case apertureND
     case focus
     case whiteBalance
-    case evBias
+    case apertureND
 
     internal var id: String { rawValue }
-
-    internal var title: String {
-        switch self {
-        case .shutter: return "快门"
-        case .iso: return "ISO"
-        case .apertureND: return "光圈·ND"
-        case .focus: return "对焦"
-        case .whiteBalance: return "白平衡"
-        case .evBias: return "EV"
-        }
-    }
 }
 
-/// 底部专业操控台：物理焦段硬切换 + 五大拍摄模式参数区 + 手动曝光/光圈ND/对焦/白平衡刻度拨盘
+/// 底部精简专业操控台：5 格「状态即开关」遥测条 + 按需展开单槽精密刻度滚轮 + 极简 5 模式条
 internal struct ControlDeckView: View {
-    @Bindable internal var camera: CameraController
-    @State private var activeTab: ActiveDialTab = .shutter
+    private static let focusStepCount: Int = 21
+    private static let kelvinStops: [Int] = [
+        2400, 2600, 2800, 3000, 3200, 3400, 3600, 3800, 4000, 4200,
+        4400, 4600, 4800, 5000, 5200, 5400, 5600, 5800, 6000, 6200,
+        6500, 6800, 7200, 7600, 8000, 8500, 9000, 9500
+    ]
 
-    internal init(camera: CameraController) {
+    @Bindable internal var camera: CameraController
+    @Binding internal var activeDial: ActiveDialKind?
+    internal let onModeChanged: (CaptureMode) -> Void
+
+    internal init(
+        camera: CameraController,
+        activeDial: Binding<ActiveDialKind?>,
+        onModeChanged: @escaping (CaptureMode) -> Void
+    ) {
         self.camera = camera
+        self._activeDial = activeDial
+        self.onModeChanged = onModeChanged
     }
 
     internal var body: some View {
         VStack(spacing: 8) {
-            // 1. 物理原生焦段切换栏 + 旁轴参考框线
-            lensAndFramelineBar
+            // Row 1: 5-cell Status = Trigger Telemetry Bar
+            telemetryTriggerBar
 
-            // 2. 当前拍摄模式的专属参数条（长曝光 / 曝光包围 / 对焦包围 / 像素位移 / 单帧曝光档位）
-            modeSpecificSubPanel
+            // On-Demand Single-Slot PrecisionTickWheel
+            if let dial = activeDial {
+                activeDialSlot(for: dial)
+                    .transition(.opacity.combined(with: .move(edge: .top)))
+            }
 
-            // 3. 手动参数页签栏 + 精密刻度滑轨
-            manualParameterTabs
-            activeParameterDial
-
-            // 4. 五大核心拍摄模式切换条
+            // Row 2: Slim 5-Mode Strip
             captureModeStrip
         }
         .padding(.horizontal, 10)
-        .padding(.vertical, 6)
+        .padding(.top, 8)
+        .padding(.bottom, 6)
         .background(CameraTheme.deckBackground)
+        .overlay(alignment: .top) {
+            Rectangle()
+                .fill(CameraTheme.subtleStroke)
+                .frame(height: 0.5)
+        }
+        .opacity(isLiveBulbRunning ? 0.22 : 1.0)
+        .allowsHitTesting(!isLiveBulbRunning)
+        .animation(.easeInOut(duration: 0.24), value: isLiveBulbRunning)
     }
 
-    // MARK: - 1. 物理光学焦段 + 取景框线
+    // MARK: - Row 1: 5-Cell Telemetry Bar
 
-    private var lensAndFramelineBar: some View {
-        HStack(spacing: 6) {
-            ForEach(camera.availableLenses) { lens in
-                let selected = camera.activeLens == lens
-                Button {
-                    camera.activeLens = lens
-                    CameraTheme.lightTick()
-                } label: {
-                    HStack(spacing: 3) {
-                        Text(lens.displayTitle)
-                            .font(.system(size: 12, weight: selected ? .bold : .medium, design: .monospaced))
-                        if selected {
-                            Text(lens.zoomLabel)
-                                .font(.system(size: 9, weight: .semibold, design: .monospaced))
-                                .opacity(0.8)
-                        }
-                    }
-                    .foregroundStyle(selected ? .black : .white)
-                    .padding(.horizontal, selected ? 10 : 8)
-                    .padding(.vertical, 5)
-                    .background(selected ? CameraTheme.amberAccent : CameraTheme.cardBackground)
-                    .clipShape(Capsule())
-                }
+    private var telemetryTriggerBar: some View {
+        HStack(spacing: 5) {
+            telemetryCell(
+                kind: .shutter,
+                label: "快门",
+                value: ExposureScale.formatShutter(displayedShutter),
+                isManualOverride: camera.exposureProgram.controlsShutter
+            )
+
+            telemetryCell(
+                kind: .iso,
+                label: "ISO",
+                value: "\(Int(displayedISO.rounded()))",
+                isManualOverride: camera.exposureProgram.controlsISO
+            )
+
+            telemetryCell(
+                kind: .focus,
+                label: "对焦",
+                value: camera.isManualFocus ? String(format: "%.2f", camera.manualLensPosition) : "AF",
+                isManualOverride: camera.isManualFocus
+            )
+
+            telemetryCell(
+                kind: .whiteBalance,
+                label: "WB",
+                value: "\(displayedKelvin)K",
+                isManualOverride: camera.whiteBalance.isManual
+            )
+
+            telemetryCell(
+                kind: .apertureND,
+                label: "光圈·ND",
+                value: camera.aperture.electronicND == .off
+                    ? ExposureScale.formatFStop(camera.activeLens.nominalFNumber)
+                    : camera.aperture.electronicND.shortBadge,
+                isManualOverride: camera.aperture.electronicND != .off
+            )
+        }
+    }
+
+    private func telemetryCell(
+        kind: ActiveDialKind,
+        label: String,
+        value: String,
+        isManualOverride: Bool
+    ) -> some View {
+        let isSelected = activeDial == kind
+        return Button {
+            withAnimation(.snappy(duration: 0.22)) {
+                activeDial = isSelected ? nil : kind
             }
-
-            Spacer(minLength: 4)
-
-            // 旁轴无损构图框线菜单
-            Menu {
-                ForEach(FramelineGuide.allCases) { guide in
-                    Button {
-                        camera.frameline = guide
-                        CameraTheme.lightTick()
-                    } label: {
-                        Label(guide.title, systemImage: camera.frameline == guide ? "checkmark" : "viewfinder")
-                    }
-                }
-            } label: {
+            CameraTheme.lightTick()
+        } label: {
+            VStack(spacing: 2.5) {
                 HStack(spacing: 3) {
-                    Image(systemName: "viewfinder")
-                        .font(.system(size: 10, weight: .semibold))
-                    Text(camera.frameline == .none ? "框线" : camera.frameline.title)
-                        .font(.system(size: 10, weight: .semibold))
+                    Text(label)
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(isSelected ? CameraTheme.amberAccent : CameraTheme.secondaryText)
+                        .lineLimit(1)
+
+                    if isManualOverride {
+                        Circle()
+                            .fill(CameraTheme.amberAccent)
+                            .frame(width: 4, height: 4)
+                    }
                 }
-                .foregroundStyle(camera.frameline == .none ? CameraTheme.secondaryText : CameraTheme.amberAccent)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 5)
-                .background(CameraTheme.cardBackground)
-                .clipShape(Capsule())
+
+                Text(value)
+                    .font(.system(size: 12, weight: .bold, design: .monospaced))
+                    .foregroundStyle(isSelected || isManualOverride ? CameraTheme.amberAccent : .white)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
+                    .rotationEffect(.degrees(camera.motion.iconRotationDegrees))
+                    .animation(.easeOut(duration: 0.2), value: camera.motion.iconRotationDegrees)
             }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 6)
+            .padding(.horizontal, 3)
+            .background(isSelected ? CameraTheme.amberSurface : CameraTheme.surfaceFill)
+            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .stroke(
+                        isSelected ? CameraTheme.amberAccent : CameraTheme.subtleStroke,
+                        lineWidth: isSelected ? 1.0 : 0.6
+                    )
+            )
         }
+        .buttonStyle(.plain)
     }
 
-    // MARK: - 2. 五大模式专属控制面板
+    // MARK: - On-Demand PrecisionTickWheel Slot
 
     @ViewBuilder
-    private var modeSpecificSubPanel: some View {
-        switch camera.captureMode {
-        case .single:
-            HStack(spacing: 6) {
-                ForEach(ExposureProgram.allCases) { prog in
-                    let active = camera.exposureProgram == prog
-                    Button {
-                        camera.exposureProgram = prog
-                        if prog == .isoPriority { activeTab = .iso }
-                        if prog == .shutterPriority { activeTab = .shutter }
-                        if prog == .auto { activeTab = .evBias }
-                        CameraTheme.lightTick()
-                    } label: {
-                        Text(prog.badge)
-                            .font(.system(size: 11, weight: .bold, design: .monospaced))
-                            .foregroundStyle(active ? .black : .white)
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 4)
-                            .background(active ? CameraTheme.amberAccent : CameraTheme.cardBackground)
-                            .clipShape(RoundedRectangle(cornerRadius: 5))
-                    }
-                }
-
-                Spacer()
-
-                Toggle(isOn: $camera.ettrHighlightProtection) {
-                    Text("ETTR 护高光")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(camera.ettrHighlightProtection ? CameraTheme.amberAccent : CameraTheme.secondaryText)
-                }
-                .toggleStyle(.button)
-                .tint(CameraTheme.amberAccent)
-                .controlSize(.mini)
-            }
-
-        case .longExposure:
-            VStack(spacing: 5) {
-                HStack(spacing: 5) {
-                    ForEach(LongExposureStackMode.allCases) { mode in
-                        let selected = camera.longExposure.stackMode == mode
-                        Button {
-                            camera.longExposure.stackMode = mode
-                            CameraTheme.lightTick()
-                        } label: {
-                            Text(mode.title)
-                                .font(.system(size: 10, weight: .semibold))
-                                .foregroundStyle(selected ? .black : .white)
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 4)
-                                .background(selected ? CameraTheme.amberAccent : CameraTheme.cardBackground)
-                                .clipShape(RoundedRectangle(cornerRadius: 5))
-                        }
-                    }
-                    Spacer()
-                }
-
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
-                        Button {
-                            camera.longExposure.isLiveBulb.toggle()
-                            CameraTheme.lightTick()
-                        } label: {
-                            Text("LIVE BULB 实时显影")
-                                .font(.system(size: 10, weight: .bold, design: .monospaced))
-                                .foregroundStyle(camera.longExposure.isLiveBulb ? .white : CameraTheme.secondaryText)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 4)
-                                .background(camera.longExposure.isLiveBulb ? CameraTheme.alertRed : CameraTheme.cardBackground)
-                                .clipShape(RoundedRectangle(cornerRadius: 5))
-                        }
-
-                        ForEach(LongExposureSettings.presetDurations, id: \.self) { sec in
-                            let selected = !camera.longExposure.isLiveBulb && abs(camera.longExposure.durationSeconds - sec) < 0.1
-                            Button {
-                                camera.longExposure.isLiveBulb = false
-                                camera.longExposure.durationSeconds = sec
-                                CameraTheme.lightTick()
-                            } label: {
-                                Text("\(Int(sec))s")
-                                    .font(.system(size: 11, weight: .bold, design: .monospaced))
-                                    .foregroundStyle(selected ? .black : .white)
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 4)
-                                    .background(selected ? CameraTheme.amberAccent : CameraTheme.cardBackground)
-                                    .clipShape(RoundedRectangle(cornerRadius: 5))
-                            }
-                        }
-                    }
-                }
-            }
-
-        case .exposureBracket:
-            HStack(spacing: 6) {
-                ForEach(ExposureBracketSettings.supportedCounts, id: \.self) { count in
-                    let sel = camera.exposureBracket.frameCount == count
-                    Button {
-                        camera.exposureBracket.frameCount = count
-                        CameraTheme.lightTick()
-                    } label: {
-                        Text("\(count)张")
-                            .font(.system(size: 11, weight: .bold, design: .monospaced))
-                            .foregroundStyle(sel ? .black : .white)
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 4)
-                            .background(sel ? CameraTheme.amberAccent : CameraTheme.cardBackground)
-                            .clipShape(RoundedRectangle(cornerRadius: 5))
-                    }
-                }
-
-                Menu {
-                    ForEach(ExposureBracketSettings.supportedSteps, id: \.self) { step in
-                        Button(String(format: "步进 ±%.1f EV", step)) {
-                            camera.exposureBracket.stepEV = step
-                        }
-                    }
-                } label: {
-                    Text(String(format: "±%.1f EV", camera.exposureBracket.stepEV))
-                        .font(.system(size: 11, weight: .bold, design: .monospaced))
-                        .foregroundStyle(CameraTheme.amberAccent)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background(CameraTheme.cardBackground)
-                        .clipShape(RoundedRectangle(cornerRadius: 5))
-                }
-
-                Spacer()
-
-                Button {
-                    camera.exposureBracket.delivery = (camera.exposureBracket.delivery == .merge16BitTIFF)
-                        ? .rawSequenceFolder
-                        : .merge16BitTIFF
-                    CameraTheme.lightTick()
-                } label: {
-                    Text(camera.exposureBracket.delivery == .merge16BitTIFF ? "机内HDR 16-bit" : "存底片序列")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background(CameraTheme.cardBackground)
-                        .clipShape(RoundedRectangle(cornerRadius: 5))
-                }
-            }
-
-        case .focusBracket:
-            VStack(spacing: 5) {
-                HStack(spacing: 6) {
-                    Button {
-                        camera.markCurrentFocusAsNearPointA()
-                    } label: {
-                        Text(String(format: "设近点A %.2f", camera.focusBracket.nearLensPosition))
-                            .font(.system(size: 10, weight: .bold, design: .monospaced))
-                            .foregroundStyle(.black)
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 4)
-                            .background(CameraTheme.amberAccent)
-                            .clipShape(RoundedRectangle(cornerRadius: 5))
-                    }
-
-                    Image(systemName: "arrow.right")
-                        .font(.system(size: 9, weight: .bold))
-                        .foregroundStyle(CameraTheme.secondaryText)
-
-                    Button {
-                        camera.markCurrentFocusAsFarPointB()
-                    } label: {
-                        Text(String(format: "设远点B %.2f", camera.focusBracket.farLensPosition))
-                            .font(.system(size: 10, weight: .bold, design: .monospaced))
-                            .foregroundStyle(.black)
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 4)
-                            .background(CameraTheme.amberAccent)
-                            .clipShape(RoundedRectangle(cornerRadius: 5))
-                    }
-
-                    Spacer()
-
-                    Text("共 \(camera.plannedFocusBracketPositions.count) 层")
-                        .font(.system(size: 11, weight: .bold, design: .monospaced))
-                        .foregroundStyle(CameraTheme.levelGreen)
-                }
-
-                HStack(spacing: 6) {
-                    ForEach(FocusStepDensity.allCases) { density in
-                        let sel = camera.focusBracket.density == density
-                        Button {
-                            camera.focusBracket.density = density
-                            CameraTheme.lightTick()
-                        } label: {
-                            Text(density.title)
-                                .font(.system(size: 10, weight: .semibold))
-                                .foregroundStyle(sel ? .black : .white)
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 3.5)
-                                .background(sel ? Color.white : CameraTheme.cardBackground)
-                                .clipShape(RoundedRectangle(cornerRadius: 4))
-                        }
-                    }
-
-                    Spacer()
-
-                    Button {
-                        camera.focusBracket.compensateBreathing.toggle()
-                        CameraTheme.lightTick()
-                    } label: {
-                        Text(camera.focusBracket.compensateBreathing ? "呼吸校正:开" : "呼吸校正:关")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(camera.focusBracket.compensateBreathing ? CameraTheme.amberAccent : CameraTheme.secondaryText)
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 3.5)
-                            .background(CameraTheme.cardBackground)
-                            .clipShape(RoundedRectangle(cornerRadius: 4))
-                    }
-
-                    Button {
-                        camera.focusBracket.delivery = (camera.focusBracket.delivery == .merge16BitTIFF)
-                            ? .rawSequenceFolder
-                            : .merge16BitTIFF
-                        CameraTheme.lightTick()
-                    } label: {
-                        Text(camera.focusBracket.delivery == .merge16BitTIFF ? "合成TIFF" : "存序列")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 3.5)
-                            .background(CameraTheme.cardBackground)
-                            .clipShape(RoundedRectangle(cornerRadius: 4))
-                    }
-                }
-            }
-
-        case .pixelShift:
-            HStack(spacing: 6) {
-                ForEach(PixelShiftSettings.supportedCounts, id: \.self) { count in
-                    let sel = camera.pixelShift.frameCount == count
-                    Button {
-                        camera.pixelShift.frameCount = count
-                        CameraTheme.lightTick()
-                    } label: {
-                        Text("\(count)帧")
-                            .font(.system(size: 11, weight: .bold, design: .monospaced))
-                            .foregroundStyle(sel ? .black : .white)
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 4)
-                            .background(sel ? CameraTheme.amberAccent : CameraTheme.cardBackground)
-                            .clipShape(RoundedRectangle(cornerRadius: 5))
-                    }
-                }
-
-                ForEach(PixelShiftOutputScale.allCases) { scale in
-                    let sel = camera.pixelShift.outputScale == scale
-                    Button {
-                        camera.pixelShift.outputScale = scale
-                        CameraTheme.lightTick()
-                    } label: {
-                        Text(scale == .superRes2x ? "2× 超分" : "1× 真彩")
-                            .font(.system(size: 10, weight: .bold))
-                            .foregroundStyle(sel ? .black : .white)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 4)
-                            .background(sel ? Color.white : CameraTheme.cardBackground)
-                            .clipShape(RoundedRectangle(cornerRadius: 5))
-                    }
-                }
-
-                Spacer()
-
-                Button {
-                    camera.pixelShift.deghostingEnabled.toggle()
-                    CameraTheme.lightTick()
-                } label: {
-                    Text(camera.pixelShift.deghostingEnabled ? "除鬼影:开" : "除鬼影:关")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(camera.pixelShift.deghostingEnabled ? CameraTheme.levelGreen : CameraTheme.secondaryText)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 4)
-                        .background(CameraTheme.cardBackground)
-                        .clipShape(RoundedRectangle(cornerRadius: 5))
-                }
-            }
-        }
-    }
-
-    // MARK: - 3. 手动参数拨盘区
-
-    private var manualParameterTabs: some View {
-        HStack(spacing: 4) {
-            ForEach(ActiveDialTab.allCases) { tab in
-                let selected = activeTab == tab
-                Button {
-                    activeTab = tab
-                    CameraTheme.lightTick()
-                } label: {
-                    Text(tab.title)
-                        .font(.system(size: 11, weight: selected ? .bold : .medium))
-                        .foregroundStyle(selected ? CameraTheme.amberAccent : CameraTheme.secondaryText)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 4)
-                        .background(selected ? CameraTheme.cardBackground : Color.clear)
-                        .clipShape(RoundedRectangle(cornerRadius: 5))
-                }
-            }
-        }
-    }
-
-    @ViewBuilder
-    private var activeParameterDial: some View {
-        switch activeTab {
+    private func activeDialSlot(for dial: ActiveDialKind) -> some View {
+        switch dial {
         case .shutter:
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 6) {
-                    ForEach(ExposureScale.shutterStopsSeconds, id: \.self) { sec in
-                        let sel = camera.exposureProgram.controlsShutter && abs(camera.manualShutterSeconds - sec) < sec * 0.08
-                        Button {
-                            if !camera.exposureProgram.controlsShutter {
-                                camera.exposureProgram = .manual
-                            }
-                            camera.manualShutterSeconds = sec
-                            CameraTheme.lightTick()
-                        } label: {
-                            Text(ExposureScale.formatShutter(sec))
-                                .font(.system(size: 11, weight: .bold, design: .monospaced))
-                                .foregroundStyle(sel ? .black : .white)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 5)
-                                .background(sel ? CameraTheme.amberAccent : CameraTheme.cardBackground)
-                                .clipShape(RoundedRectangle(cornerRadius: 5))
-                        }
-                    }
+            PrecisionTickWheel(
+                items: ExposureScale.shutterStopsSeconds.map { ExposureScale.formatShutter($0) },
+                selectedIndex: nearestShutterIndex(for: displayedShutter),
+                autoLabel: "AUTO",
+                isAutoActive: !camera.exposureProgram.controlsShutter,
+                onToggleAuto: {
+                    toggleShutterAuto()
+                },
+                onSelectIndex: { index in
+                    guard ExposureScale.shutterStopsSeconds.indices.contains(index) else { return }
+                    ensureManualShutterEnabled()
+                    camera.manualShutterSeconds = ExposureScale.shutterStopsSeconds[index]
                 }
-            }
+            )
+            .id(ActiveDialKind.shutter)
 
         case .iso:
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 6) {
-                    ForEach(ExposureScale.isoStops, id: \.self) { iso in
-                        let sel = camera.exposureProgram.controlsISO && abs(camera.manualISO - iso) < 2
-                        Button {
-                            if !camera.exposureProgram.controlsISO {
-                                camera.exposureProgram = .isoPriority
-                            }
-                            camera.manualISO = iso
-                            CameraTheme.lightTick()
-                        } label: {
-                            Text("\(Int(iso))")
-                                .font(.system(size: 11, weight: .bold, design: .monospaced))
-                                .foregroundStyle(sel ? .black : .white)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 5)
-                                .background(sel ? CameraTheme.amberAccent : CameraTheme.cardBackground)
-                                .clipShape(RoundedRectangle(cornerRadius: 5))
-                        }
-                    }
+            PrecisionTickWheel(
+                items: ExposureScale.isoStops.map { "\(Int($0))" },
+                selectedIndex: nearestISOIndex(for: displayedISO),
+                autoLabel: "AUTO",
+                isAutoActive: !camera.exposureProgram.controlsISO,
+                onToggleAuto: {
+                    toggleISOAuto()
+                },
+                onSelectIndex: { index in
+                    guard ExposureScale.isoStops.indices.contains(index) else { return }
+                    ensureManualISOEnabled()
+                    camera.manualISO = ExposureScale.isoStops[index]
                 }
-            }
-
-        case .apertureND:
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 6) {
-                    Text("物理 \(ExposureScale.formatFStop(camera.activeLens.nominalFNumber))")
-                        .font(.system(size: 10, weight: .bold, design: .monospaced))
-                        .foregroundStyle(CameraTheme.secondaryText)
-                        .padding(.horizontal, 6)
-
-                    Button {
-                        camera.aperture.captureDepthSidecar.toggle()
-                        CameraTheme.lightTick()
-                    } label: {
-                        Text(camera.aperture.captureDepthSidecar ? "深度图附属:开" : "采集深度图")
-                            .font(.system(size: 10, weight: .bold))
-                            .foregroundStyle(camera.aperture.captureDepthSidecar ? .black : .white)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 5)
-                            .background(camera.aperture.captureDepthSidecar ? CameraTheme.levelGreen : CameraTheme.cardBackground)
-                            .clipShape(RoundedRectangle(cornerRadius: 5))
-                    }
-
-                    ForEach(ElectronicND.allCases) { nd in
-                        let sel = camera.aperture.electronicND == nd
-                        Button {
-                            camera.aperture.electronicND = nd
-                            CameraTheme.lightTick()
-                        } label: {
-                            Text(nd.shortBadge)
-                                .font(.system(size: 11, weight: .bold, design: .monospaced))
-                                .foregroundStyle(sel ? .black : .white)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 5)
-                                .background(sel ? CameraTheme.amberAccent : CameraTheme.cardBackground)
-                                .clipShape(RoundedRectangle(cornerRadius: 5))
-                        }
-                    }
-                }
-            }
+            )
+            .id(ActiveDialKind.iso)
 
         case .focus:
-            HStack(spacing: 8) {
-                Button {
+            PrecisionTickWheel(
+                items: focusStepLabels,
+                selectedIndex: currentFocusStepIndex,
+                autoLabel: "AF",
+                isAutoActive: !camera.isManualFocus,
+                onToggleAuto: {
                     camera.isManualFocus.toggle()
                     if camera.isManualFocus {
                         camera.focusPeakingEnabled = true
                     }
-                    CameraTheme.lightTick()
-                } label: {
-                    Text(camera.isManualFocus ? "MF" : "AF")
-                        .font(.system(size: 11, weight: .heavy, design: .monospaced))
-                        .foregroundStyle(camera.isManualFocus ? .black : .white)
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 5)
-                        .background(camera.isManualFocus ? CameraTheme.amberAccent : CameraTheme.cardBackground)
-                        .clipShape(RoundedRectangle(cornerRadius: 5))
-                }
-
-                Image(systemName: "camera.macro")
-                    .font(.system(size: 11))
-                    .foregroundStyle(CameraTheme.secondaryText)
-
-                Slider(
-                    value: Binding(
-                        get: { Double(camera.manualLensPosition) },
-                        set: { newVal in
-                            if !camera.isManualFocus { camera.isManualFocus = true }
-                            camera.manualLensPosition = Float(newVal)
-                        }
-                    ),
-                    in: 0.0...1.0,
-                    onEditingChanged: { editing in
-                        camera.isAdjustingFocusSlider = editing
+                },
+                onSelectIndex: { index in
+                    let clamped = min(max(index, 0), Self.focusStepCount - 1)
+                    if !camera.isManualFocus {
+                        camera.isManualFocus = true
                     }
-                )
-                .tint(CameraTheme.amberAccent)
-
-                Text("∞")
-                    .font(.system(size: 13, weight: .bold))
-                    .foregroundStyle(CameraTheme.secondaryText)
-
-                Text(String(format: "%.2f", camera.isManualFocus ? camera.manualLensPosition : camera.liveLensPosition))
-                    .font(.system(size: 11, weight: .bold, design: .monospaced))
-                    .foregroundStyle(CameraTheme.amberAccent)
-                    .frame(width: 34)
+                    camera.manualLensPosition = Float(clamped) / Float(Self.focusStepCount - 1)
+                },
+                onEditingChanged: { editing in
+                    camera.isAdjustingFocusSlider = editing
+                }
+            )
+            .id(ActiveDialKind.focus)
+            .onDisappear {
+                camera.isAdjustingFocusSlider = false
             }
 
         case .whiteBalance:
             HStack(spacing: 6) {
-                Button {
-                    camera.whiteBalance.isManual.toggle()
-                    CameraTheme.lightTick()
-                } label: {
-                    Text(camera.whiteBalance.isManual ? "MWB" : "AWB")
-                        .font(.system(size: 11, weight: .bold, design: .monospaced))
-                        .foregroundStyle(camera.whiteBalance.isManual ? .black : .white)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 5)
-                        .background(camera.whiteBalance.isManual ? CameraTheme.amberAccent : CameraTheme.cardBackground)
-                        .clipShape(RoundedRectangle(cornerRadius: 5))
-                }
+                PrecisionTickWheel(
+                    items: Self.kelvinStops.map { "\($0)K" },
+                    selectedIndex: nearestKelvinIndex(for: displayedKelvin),
+                    autoLabel: "AWB",
+                    isAutoActive: !camera.whiteBalance.isManual,
+                    onToggleAuto: {
+                        camera.whiteBalance.isManual.toggle()
+                    },
+                    onSelectIndex: { index in
+                        guard Self.kelvinStops.indices.contains(index) else { return }
+                        camera.whiteBalance.isManual = true
+                        camera.whiteBalance.kelvin = Float(Self.kelvinStops[index])
+                    }
+                )
+                .id(ActiveDialKind.whiteBalance)
 
                 Button {
                     camera.lockGrayCardWhiteBalance()
-                } label: {
-                    HStack(spacing: 3) {
-                        Image(systemName: "eyedropper.halffull")
-                        Text("灰卡")
-                    }
-                    .font(.system(size: 10, weight: .bold))
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 5)
-                    .background(CameraTheme.cardBackground)
-                    .clipShape(RoundedRectangle(cornerRadius: 5))
-                }
-
-                Slider(
-                    value: Binding(
-                        get: { Double(camera.whiteBalance.kelvin) },
-                        set: { val in
-                            camera.whiteBalance.isManual = true
-                            camera.whiteBalance.kelvin = Float(val)
-                        }
-                    ),
-                    in: 2400...9500,
-                    step: 50
-                )
-                .tint(CameraTheme.amberAccent)
-
-                Text("\(Int(camera.whiteBalance.kelvin))K")
-                    .font(.system(size: 11, weight: .bold, design: .monospaced))
-                    .foregroundStyle(CameraTheme.amberAccent)
-                    .frame(width: 48, alignment: .trailing)
-            }
-
-        case .evBias:
-            HStack(spacing: 8) {
-                Button {
-                    camera.exposureBiasEV = 0
                     CameraTheme.lightTick()
                 } label: {
-                    Text("归零")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 5)
-                        .background(CameraTheme.cardBackground)
-                        .clipShape(RoundedRectangle(cornerRadius: 5))
+                    VStack(spacing: 2) {
+                        Image(systemName: "eyedropper.halffull")
+                            .font(.system(size: 11, weight: .bold))
+                        Text("灰卡")
+                            .font(.system(size: 9.5, weight: .bold))
+                    }
+                    .foregroundStyle(.white)
+                    .frame(width: 46, height: 50)
+                    .background(Color.black.opacity(0.55))
+                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .stroke(CameraTheme.subtleStroke, lineWidth: 0.8)
+                    )
                 }
-
-                Slider(
-                    value: Binding(
-                        get: { Double(camera.exposureBiasEV) },
-                        set: { val in
-                            if camera.exposureProgram == .manual {
-                                camera.exposureProgram = .isoPriority
-                            }
-                            camera.exposureBiasEV = Float(val)
-                        }
-                    ),
-                    in: -3.0...3.0,
-                    step: 0.1
-                )
-                .tint(CameraTheme.amberAccent)
-
-                Text(ExposureScale.formatEV(camera.exposureBiasEV))
-                    .font(.system(size: 11, weight: .bold, design: .monospaced))
-                    .foregroundStyle(CameraTheme.amberAccent)
-                    .frame(width: 62, alignment: .trailing)
+                .buttonStyle(.plain)
             }
+
+        case .apertureND:
+            let allND = ElectronicND.allCases
+            PrecisionTickWheel(
+                items: allND.map { nd in
+                    nd == .off
+                        ? ExposureScale.formatFStop(camera.activeLens.nominalFNumber)
+                        : nd.shortBadge
+                },
+                selectedIndex: allND.firstIndex(of: camera.aperture.electronicND) ?? 0,
+                autoLabel: "ND关",
+                isAutoActive: camera.aperture.electronicND == .off,
+                onToggleAuto: {
+                    if camera.aperture.electronicND == .off {
+                        camera.aperture.electronicND = .nd4
+                    } else {
+                        camera.aperture.electronicND = .off
+                    }
+                },
+                onSelectIndex: { index in
+                    guard allND.indices.contains(index) else { return }
+                    camera.aperture.electronicND = allND[index]
+                }
+            )
+            .id(ActiveDialKind.apertureND)
         }
     }
 
-    // MARK: - 4. 五大核心拍摄模式条
+    // MARK: - Row 2: Slim 5-Mode Strip
 
     private var captureModeStrip: some View {
         HStack(spacing: 4) {
             ForEach(CaptureMode.allCases) { mode in
                 let selected = camera.captureMode == mode
                 Button {
-                    camera.captureMode = mode
-                    if mode == .focusBracket {
-                        activeTab = .focus
-                        camera.focusPeakingEnabled = true
-                    }
+                    onModeChanged(mode)
                     CameraTheme.lightTick()
                 } label: {
-                    Text(mode.title)
-                        .font(.system(size: 11, weight: selected ? .heavy : .medium))
-                        .foregroundStyle(selected ? CameraTheme.amberAccent : Color.white.opacity(0.65))
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 5)
+                    VStack(spacing: 3) {
+                        Text(shortModeTitle(for: mode))
+                            .font(.system(size: 11.5, weight: selected ? .bold : .medium))
+                            .foregroundStyle(selected ? CameraTheme.amberAccent : Color.white.opacity(0.62))
+                            .lineLimit(1)
+
+                        Circle()
+                            .fill(selected ? CameraTheme.amberAccent : Color.clear)
+                            .frame(width: 4, height: 4)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 3)
                 }
+                .buttonStyle(.plain)
             }
         }
+    }
+
+    // MARK: - Telemetry & Wheel Helpers
+
+    private var isLiveBulbRunning: Bool {
+        if case .liveBulb = camera.activityState {
+            return true
+        }
+        return false
+    }
+
+    private var displayedShutter: Double {
+        camera.exposureProgram.controlsShutter ? camera.manualShutterSeconds : camera.liveShutterSeconds
+    }
+
+    private var displayedISO: Float {
+        camera.exposureProgram.controlsISO ? camera.manualISO : camera.liveISO
+    }
+
+    private var displayedKelvin: Int {
+        camera.whiteBalance.isManual ? Int(camera.whiteBalance.kelvin.rounded()) : camera.liveKelvin
+    }
+
+    private var focusStepLabels: [String] {
+        (0..<Self.focusStepCount).map { idx in
+            if idx == Self.focusStepCount - 1 {
+                return "∞"
+            }
+            let pos = Float(idx) / Float(Self.focusStepCount - 1)
+            return String(format: "%.2f", pos)
+        }
+    }
+
+    private var currentFocusStepIndex: Int {
+        let pos = camera.isManualFocus ? camera.manualLensPosition : camera.liveLensPosition
+        let scaled = Int((pos * Float(Self.focusStepCount - 1)).rounded())
+        return min(max(scaled, 0), Self.focusStepCount - 1)
+    }
+
+    private func shortModeTitle(for mode: CaptureMode) -> String {
+        switch mode {
+        case .single: return "单帧"
+        case .longExposure: return "长曝光"
+        case .exposureBracket: return "曝光包围"
+        case .focusBracket: return "对焦包围"
+        case .pixelShift: return "像素位移"
+        }
+    }
+
+    private func ensureManualShutterEnabled() {
+        switch camera.exposureProgram {
+        case .auto:
+            camera.exposureProgram = .shutterPriority
+        case .isoPriority:
+            camera.exposureProgram = .manual
+        case .shutterPriority, .manual:
+            break
+        }
+    }
+
+    private func toggleShutterAuto() {
+        switch camera.exposureProgram {
+        case .auto:
+            camera.exposureProgram = .shutterPriority
+        case .isoPriority:
+            camera.exposureProgram = .manual
+        case .shutterPriority:
+            camera.exposureProgram = .auto
+        case .manual:
+            camera.exposureProgram = .isoPriority
+        }
+    }
+
+    private func ensureManualISOEnabled() {
+        switch camera.exposureProgram {
+        case .auto:
+            camera.exposureProgram = .isoPriority
+        case .shutterPriority:
+            camera.exposureProgram = .manual
+        case .isoPriority, .manual:
+            break
+        }
+    }
+
+    private func toggleISOAuto() {
+        switch camera.exposureProgram {
+        case .auto:
+            camera.exposureProgram = .isoPriority
+        case .shutterPriority:
+            camera.exposureProgram = .manual
+        case .isoPriority:
+            camera.exposureProgram = .auto
+        case .manual:
+            camera.exposureProgram = .shutterPriority
+        }
+    }
+
+    private func nearestShutterIndex(for seconds: Double) -> Int {
+        let targetLog = log2(max(seconds, 1.0 / 16000.0))
+        var bestIdx = 0
+        var bestDist = Double.greatestFiniteMagnitude
+        for (idx, stop) in ExposureScale.shutterStopsSeconds.enumerated() {
+            let dist = abs(log2(stop) - targetLog)
+            if dist < bestDist {
+                bestDist = dist
+                bestIdx = idx
+            }
+        }
+        return bestIdx
+    }
+
+    private func nearestISOIndex(for iso: Float) -> Int {
+        var bestIdx = 0
+        var bestDist = Float.greatestFiniteMagnitude
+        for (idx, stop) in ExposureScale.isoStops.enumerated() {
+            let dist = abs(stop - iso)
+            if dist < bestDist {
+                bestDist = dist
+                bestIdx = idx
+            }
+        }
+        return bestIdx
+    }
+
+    private func nearestKelvinIndex(for kelvin: Int) -> Int {
+        var bestIdx = 0
+        var bestDist = Int.max
+        for (idx, stop) in Self.kelvinStops.enumerated() {
+            let dist = abs(stop - kelvin)
+            if dist < bestDist {
+                bestDist = dist
+                bestIdx = idx
+            }
+        }
+        return bestIdx
     }
 }

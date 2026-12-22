@@ -1,7 +1,8 @@
-import AVFoundation
+@preconcurrency import AVFoundation
 import CoreGraphics
 import CoreImage
 import Foundation
+import ImageIO
 import Observation
 import RetouchImaging
 import simd
@@ -317,6 +318,10 @@ public final class CameraController: NSObject {
 
     // MARK: - 五大模式执行链路
 
+    private var deviceMultiFrameMaxEdge: Int {
+        ProcessInfo.processInfo.physicalMemory < 5_000_000_000 ? 2400 : 3600
+    }
+
     private func performSingleProCapture(summaryBase: CaptureMetadataSummary) async throws {
         // 若开启了电子 ND（模拟小光圈减光），自动采样对应档位帧数做均值堆栈
         if aperture.electronicND != .off, let processor {
@@ -324,8 +329,15 @@ public final class CameraController: NSObject {
             var frames: [InputSensorFrame] = []
             for i in 0..<frameCount {
                 activityState = .capturing(currentFrame: i + 1, totalFrames: frameCount, label: aperture.electronicND.shortBadge)
+                motion.resetBurstPeak()
                 if let img = await captureSingleAlignedFrame(evOffset: 0, lensPosition: nil, jitterIndex: i) {
-                    frames.append(InputSensorFrame(image: img, gyroShiftPrior: motion.samplePixelShiftPrior()))
+                    frames.append(
+                        InputSensorFrame(
+                            image: img,
+                            gyroShiftPrior: motion.samplePixelShiftPrior(),
+                            angularSpeedDPS: motion.consumeBurstPeakDPS()
+                        )
+                    )
                 }
             }
             activityState = .merging(label: "合成 16-bit 电子 ND 底片")
@@ -356,7 +368,14 @@ public final class CameraController: NSObject {
             return
         }
 
-        guard let processor, let frame = await captureSingleAlignedFrame(evOffset: 0, lensPosition: nil, jitterIndex: 0) else { return }
+        guard let processor else { return }
+        let frame: CGImage?
+        if !isUsingSimulatedSensor {
+            frame = await captureHardwareStillCGImage(maxLongEdge: deviceMultiFrameMaxEdge)
+        } else {
+            frame = await captureSingleAlignedFrame(evOffset: 0, lensPosition: nil, jitterIndex: 0)
+        }
+        guard let frame else { return }
         let bitmap = try processor.convertSingleFrameTo16Bit(frame)
         _ = try store.save16BitTIFF(
             bitmap: bitmap,
@@ -388,8 +407,15 @@ public final class CameraController: NSObject {
                 activityState = .capturing(currentFrame: frames.count + 1, totalFrames: clampedTotal, label: longExposure.stackMode.title)
             }
 
+            motion.resetBurstPeak()
             if let img = await captureSingleAlignedFrame(evOffset: 0, lensPosition: nil, jitterIndex: frames.count) {
-                frames.append(InputSensorFrame(image: img, gyroShiftPrior: motion.samplePixelShiftPrior()))
+                frames.append(
+                    InputSensorFrame(
+                        image: img,
+                        gyroShiftPrior: motion.samplePixelShiftPrior(),
+                        angularSpeedDPS: motion.consumeBurstPeakDPS()
+                    )
+                )
                 // Live Bulb 或超过 3 帧时实时在取景器展示堆栈演进效果
                 if frames.count >= 2 {
                     _ = try? processor.stackLongExposure(frames: frames, mode: longExposure.stackMode) { [weak self] liveImg, _ in
@@ -401,14 +427,25 @@ public final class CameraController: NSObject {
         }
 
         guard !frames.isEmpty else { return }
+        var finalFrames = frames
+        var rejectedCount = 0
+        if (longExposure.stackMode == .silkyWaterMean || longExposure.stackMode == .crowdRemovalMedian) && frames.count >= 4 {
+            let filtered = MultiFrameProcessor.filterShakyFrames(frames, maxAngularSpeedDPS: 4.5)
+            if !filtered.kept.isEmpty {
+                finalFrames = filtered.kept
+                rejectedCount = filtered.rejectedCount
+            }
+        }
+
         activityState = .merging(label: "写出 16-bit 慢门底片")
         let actualDuration = max(Date().timeIntervalSince(startTime), longExposure.isLiveBulb ? 0.5 : longExposure.durationSeconds)
-        let bitmap = try processor.stackLongExposure(frames: frames, mode: longExposure.stackMode)
+        let bitmap = try processor.stackLongExposure(frames: finalFrames, mode: longExposure.stackMode)
         var summary = summaryBase
         summary.shutterSeconds = actualDuration
-        summary.mergedFrameCount = frames.count
+        summary.mergedFrameCount = finalFrames.count
         _ = try store.save16BitTIFF(bitmap: bitmap, summary: summary)
-        showToast(String(format: "长曝光完成 (%.1fs · %d帧 → 16-bit TIFF)", actualDuration, frames.count))
+        let rejectedNote = rejectedCount > 0 ? "（已自动剔除 \(rejectedCount) 张手抖帧）" : ""
+        showToast(String(format: "长曝光完成 (%.1fs · %d帧 → 16-bit TIFF)%@", actualDuration, finalFrames.count, rejectedNote))
     }
 
     private func performExposureBracketCapture(summaryBase: CaptureMetadataSummary) async throws {
@@ -417,22 +454,46 @@ public final class CameraController: NSObject {
         var frames: [InputSensorFrame] = []
         var rawBlobs: [(data: Data, ext: String)] = []
 
-        for (index, ev) in offsets.enumerated() {
-            if Task.isCancelled { return }
-            activityState = .capturing(
-                currentFrame: index + 1,
-                totalFrames: offsets.count,
-                label: String(format: "AEB %+.1f EV", ev)
-            )
-            if let img = await captureSingleAlignedFrame(evOffset: ev, lensPosition: nil, jitterIndex: index) {
-                frames.append(InputSensorFrame(image: img, evOffset: ev, gyroShiftPrior: motion.samplePixelShiftPrior()))
-                if exposureBracket.delivery == .rawSequenceFolder, let single16 = try? processor.convertSingleFrameTo16Bit(img) {
-                    let tempURL = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).tif")
-                    try? TIFFCodec.write(single16, to: tempURL, compress: true)
-                    if let data = try? Data(contentsOf: tempURL) {
-                        rawBlobs.append((data: data, ext: "tif"))
+        if !isUsingSimulatedSensor {
+            frames = await captureHardwareExposureBracket(evOffsets: offsets, maxLongEdge: deviceMultiFrameMaxEdge)
+            if exposureBracket.delivery == .rawSequenceFolder {
+                for frame in frames {
+                    if let single16 = try? processor.convertSingleFrameTo16Bit(frame.image) {
+                        let tempURL = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).tif")
+                        try? TIFFCodec.write(single16, to: tempURL, compress: true)
+                        if let data = try? Data(contentsOf: tempURL) {
+                            rawBlobs.append((data: data, ext: "tif"))
+                        }
+                        try? FileManager.default.removeItem(at: tempURL)
                     }
-                    try? FileManager.default.removeItem(at: tempURL)
+                }
+            }
+        } else {
+            for (index, ev) in offsets.enumerated() {
+                if Task.isCancelled { return }
+                activityState = .capturing(
+                    currentFrame: index + 1,
+                    totalFrames: offsets.count,
+                    label: String(format: "AEB %+.1f EV", ev)
+                )
+                motion.resetBurstPeak()
+                if let img = await captureSingleAlignedFrame(evOffset: ev, lensPosition: nil, jitterIndex: index) {
+                    frames.append(
+                        InputSensorFrame(
+                            image: img,
+                            evOffset: ev,
+                            gyroShiftPrior: motion.samplePixelShiftPrior(),
+                            angularSpeedDPS: motion.consumeBurstPeakDPS()
+                        )
+                    )
+                    if exposureBracket.delivery == .rawSequenceFolder, let single16 = try? processor.convertSingleFrameTo16Bit(img) {
+                        let tempURL = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).tif")
+                        try? TIFFCodec.write(single16, to: tempURL, compress: true)
+                        if let data = try? Data(contentsOf: tempURL) {
+                            rawBlobs.append((data: data, ext: "tif"))
+                        }
+                        try? FileManager.default.removeItem(at: tempURL)
+                    }
                 }
             }
         }
@@ -463,6 +524,10 @@ public final class CameraController: NSObject {
         isAEAFLocked = true
         defer { isAEAFLocked = wasLocked }
 
+        if !isUsingSimulatedSensor, let device = currentDevice {
+            await lockExposureAndWhiteBalance(device: device)
+        }
+
         for (index, pos) in positions.enumerated() {
             if Task.isCancelled { return }
             activityState = .capturing(
@@ -470,8 +535,24 @@ public final class CameraController: NSObject {
                 totalFrames: positions.count,
                 label: String(format: "焦点 %.2f", pos)
             )
-            if let img = await captureSingleAlignedFrame(evOffset: 0, lensPosition: pos, jitterIndex: index) {
-                frames.append(InputSensorFrame(image: img, lensPosition: pos, gyroShiftPrior: motion.samplePixelShiftPrior()))
+            motion.resetBurstPeak()
+            let capturedImage: CGImage?
+            if !isUsingSimulatedSensor, let device = currentDevice {
+                await setFocusLockedAndAwaitMotor(device: device, lensPosition: pos)
+                capturedImage = await captureHardwareStillCGImage(maxLongEdge: deviceMultiFrameMaxEdge)
+            } else {
+                capturedImage = await captureSingleAlignedFrame(evOffset: 0, lensPosition: pos, jitterIndex: index)
+            }
+
+            if let img = capturedImage {
+                frames.append(
+                    InputSensorFrame(
+                        image: img,
+                        lensPosition: pos,
+                        gyroShiftPrior: motion.samplePixelShiftPrior(),
+                        angularSpeedDPS: motion.consumeBurstPeakDPS()
+                    )
+                )
                 if focusBracket.delivery == .rawSequenceFolder, let single16 = try? processor.convertSingleFrameTo16Bit(img) {
                     let tempURL = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).tif")
                     try? TIFFCodec.write(single16, to: tempURL, compress: true)
@@ -513,19 +594,39 @@ public final class CameraController: NSObject {
                 totalFrames: total,
                 label: pixelShift.outputScale.title
             )
-            if let img = await captureSingleAlignedFrame(evOffset: 0, lensPosition: nil, jitterIndex: index) {
-                frames.append(InputSensorFrame(image: img, gyroShiftPrior: motion.samplePixelShiftPrior()))
+            motion.resetBurstPeak()
+            let capturedImage: CGImage?
+            if !isUsingSimulatedSensor {
+                capturedImage = await captureHardwareStillCGImage(maxLongEdge: deviceMultiFrameMaxEdge)
+            } else {
+                capturedImage = await captureSingleAlignedFrame(evOffset: 0, lensPosition: nil, jitterIndex: index)
             }
-            try? await Task.sleep(for: .milliseconds(35))
+            if let img = capturedImage {
+                frames.append(
+                    InputSensorFrame(
+                        image: img,
+                        gyroShiftPrior: motion.samplePixelShiftPrior(),
+                        angularSpeedDPS: motion.consumeBurstPeakDPS()
+                    )
+                )
+            }
+            if isUsingSimulatedSensor {
+                try? await Task.sleep(for: .milliseconds(35))
+            }
         }
 
         guard !frames.isEmpty else { return }
+        let filtered = MultiFrameProcessor.filterShakyFrames(frames)
+        let cleanFrames = filtered.kept.isEmpty ? frames : filtered.kept
+        let rejectedCount = filtered.kept.isEmpty ? 0 : filtered.rejectedCount
+
         activityState = .merging(label: "亚像素对齐超分 + 鬼影剔除")
-        let superResBitmap = try processor.mergePixelShift(frames: frames, settings: pixelShift)
+        let superResBitmap = try processor.mergePixelShift(frames: cleanFrames, settings: pixelShift)
         var summary = summaryBase
-        summary.mergedFrameCount = frames.count
+        summary.mergedFrameCount = cleanFrames.count
         _ = try store.save16BitTIFF(bitmap: superResBitmap, summary: summary)
-        showToast("像素位移完成 (\(superResBitmap.width)×\(superResBitmap.height) 16-bit TIFF)")
+        let rejectedNote = rejectedCount > 0 ? "（已自动剔除 \(rejectedCount) 张手抖帧）" : ""
+        showToast("像素位移完成 (\(superResBitmap.width)×\(superResBitmap.height) 16-bit TIFF)\(rejectedNote)")
     }
 
     // MARK: - 单帧采集底层（兼容真机 AVFoundation 与模拟器高保真仿真源）
@@ -580,11 +681,97 @@ public final class CameraController: NSObject {
         }
     }
 
+    private func lockExposureAndWhiteBalance(device: AVCaptureDevice) async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            sessionQueue.async {
+                do {
+                    try device.lockForConfiguration()
+                    if device.isExposureModeSupported(.locked) {
+                        device.exposureMode = .locked
+                    }
+                    if device.isWhiteBalanceModeSupported(.locked) {
+                        device.whiteBalanceMode = .locked
+                    }
+                    device.unlockForConfiguration()
+                } catch {}
+                continuation.resume()
+            }
+        }
+    }
+
+    /// 驱动真机音圈马达（VCM）到位并等待 35ms 机械微震衰减（内置 450ms 超时兜底防止永不回调）
+    private func setFocusLockedAndAwaitMotor(device: AVCaptureDevice, lensPosition: Float) async {
+        let clampedPos = min(max(lensPosition, 0.0), 1.0)
+        let captureSession = session
+        let queue = sessionQueue
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            let gate = ContinuationGate(continuation: continuation)
+            queue.async {
+                guard captureSession.isRunning, device.isLockingFocusWithCustomLensPositionSupported else {
+                    gate.resumeOnce()
+                    return
+                }
+                do {
+                    try device.lockForConfiguration()
+                    device.setFocusModeLocked(lensPosition: clampedPos) { _ in
+                        gate.resumeOnce()
+                    }
+                    device.unlockForConfiguration()
+                } catch {
+                    gate.resumeOnce()
+                    return
+                }
+                queue.asyncAfter(deadline: .now() + .milliseconds(450)) {
+                    gate.resumeOnce()
+                }
+            }
+        }
+        try? await Task.sleep(for: .milliseconds(35))
+    }
+
     fileprivate struct HardwareRawCaptureResult: @unchecked Sendable {
         internal let dngData: Data
         internal let width: Int
         internal let height: Int
         internal let depthBitmap: TIFFCodec.Bitmap?
+
+        internal init(dngData: Data, width: Int, height: Int, depthBitmap: TIFFCodec.Bitmap?) {
+            self.dngData = dngData
+            self.width = width
+            self.height = height
+            self.depthBitmap = depthBitmap
+        }
+    }
+
+    private struct DeviceExposureSnapshot: Sendable {
+        internal let minDuration: CMTime
+        internal let maxDuration: CMTime
+        internal let minISO: Float
+        internal let maxISO: Float
+        internal let currentDurationSeconds: Double
+        internal let currentISO: Float
+        internal let minBias: Float
+        internal let maxBias: Float
+
+        internal init(
+            minDuration: CMTime,
+            maxDuration: CMTime,
+            minISO: Float,
+            maxISO: Float,
+            currentDurationSeconds: Double,
+            currentISO: Float,
+            minBias: Float,
+            maxBias: Float
+        ) {
+            self.minDuration = minDuration
+            self.maxDuration = maxDuration
+            self.minISO = minISO
+            self.maxISO = maxISO
+            self.currentDurationSeconds = currentDurationSeconds
+            self.currentISO = currentISO
+            self.minBias = minBias
+            self.maxBias = maxBias
+        }
     }
 
     private func captureHardwareRawDNG() async -> HardwareRawCaptureResult? {
@@ -596,21 +783,340 @@ public final class CameraController: NSObject {
         } ?? availableRawFormats.first
 
         guard let rawFormat = chosenRawFormat else { return nil }
+        let isProRAW = AVCapturePhotoOutput.isAppleProRAWPixelFormat(rawFormat)
         let settings = AVCapturePhotoSettings(rawPixelFormatType: rawFormat)
-        settings.photoQualityPrioritization = photoOutput.maxPhotoQualityPrioritization
-        if photoOutput.isDepthDataDeliverySupported && aperture.captureDepthSidecar {
+        // Pure Bayer RAW 仅允许 .speed，传入 .balanced/.quality 会直接抛出 NSInvalidArgumentException
+        settings.photoQualityPrioritization = isProRAW ? photoOutput.maxPhotoQualityPrioritization : .speed
+        // 深度附属数据仅在 Apple ProRAW 且 output 已开启深度交付时启用，避免 Pure Bayer RAW 被系统拒绝
+        if photoOutput.isDepthDataDeliveryEnabled && isProRAW && aperture.captureDepthSidecar {
             settings.isDepthDataDeliveryEnabled = true
         }
 
+        let captureSession = session
         return await withCheckedContinuation { continuation in
             let delegate = SingleRawPhotoCaptureDelegate { result in
                 continuation.resume(returning: result)
             }
-            objc_setAssociatedObject(settings, "rc_delegate", delegate, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
+            delegate.retainUntilFinished()
             sessionQueue.async { [photoOutput] in
+                guard captureSession.isRunning else {
+                    delegate.failImmediately()
+                    return
+                }
                 photoOutput.capturePhoto(with: settings, delegate: delegate)
             }
         }
+    }
+
+    /// 触发真机 OIS 光学防抖全分辨率静态拍照，并按 EXIF 方向矫正且限制长边防 OOM
+    private func captureHardwareStillCGImage(maxLongEdge: Int) async -> CGImage? {
+        guard !isUsingSimulatedSensor, currentDevice != nil else { return nil }
+        let settings = AVCapturePhotoSettings()
+        settings.photoQualityPrioritization = Self.safeProcessedQualityPrioritization(
+            desired: .balanced,
+            maxSupported: photoOutput.maxPhotoQualityPrioritization
+        )
+        settings.isDepthDataDeliveryEnabled = false
+
+        let captureSession = session
+        return await withCheckedContinuation { continuation in
+            let delegate = SingleProcessedPhotoCaptureDelegate(maxLongEdge: maxLongEdge) { image in
+                continuation.resume(returning: image)
+            }
+            delegate.retainUntilFinished()
+            sessionQueue.async { [photoOutput] in
+                guard captureSession.isRunning else {
+                    delegate.failImmediately()
+                    return
+                }
+                photoOutput.capturePhoto(with: settings, delegate: delegate)
+            }
+        }
+    }
+
+    /// 真机硬件曝光包围连拍（基于 AVCapturePhotoBracketSettings，按 maxBracketedCapturePhotoCount 分批防崩溃 + 手持安全快门保护）
+    private func captureHardwareExposureBracket(evOffsets: [Float], maxLongEdge: Int) async -> [InputSensorFrame] {
+        guard !isUsingSimulatedSensor, let device = currentDevice, !evOffsets.isEmpty else { return [] }
+
+        let maxBatch = photoOutput.maxBracketedCapturePhotoCount
+        if maxBatch <= 0 {
+            var fallbackFrames: [InputSensorFrame] = []
+            for (index, ev) in evOffsets.enumerated() {
+                if Task.isCancelled { break }
+                activityState = .capturing(
+                    currentFrame: index + 1,
+                    totalFrames: evOffsets.count,
+                    label: String(format: "AEB %+.1f EV", ev)
+                )
+                motion.resetBurstPeak()
+                await applyTemporaryBracketOverrides(device: device, evOffset: ev, lensPosition: nil)
+                try? await Task.sleep(for: .milliseconds(45))
+                if let img = await captureHardwareStillCGImage(maxLongEdge: maxLongEdge) {
+                    fallbackFrames.append(
+                        InputSensorFrame(
+                            image: img,
+                            evOffset: ev,
+                            gyroShiftPrior: motion.samplePixelShiftPrior(),
+                            angularSpeedDPS: motion.consumeBurstPeakDPS()
+                        )
+                    )
+                }
+            }
+            return fallbackFrames
+        }
+
+        let snapshot = await readDeviceExposureSnapshot(device: device)
+        let minDur = max(snapshot.minDuration.seconds, 1.0 / 100_000.0)
+        let maxDur = max(minDur, snapshot.maxDuration.seconds)
+        let rawBaseDur = exposureProgram.controlsShutter ? manualShutterSeconds : snapshot.currentDurationSeconds
+        let rawBaseISO = exposureProgram.controlsISO ? manualISO : snapshot.currentISO
+        let baseDuration = min(max((rawBaseDur.isFinite && rawBaseDur > 0) ? rawBaseDur : (1.0 / 125.0), minDur), maxDur)
+        let baseISO = min(max((rawBaseISO.isFinite && rawBaseISO > 0) ? rawBaseISO : snapshot.minISO, snapshot.minISO), snapshot.maxISO)
+        let safeMaxDuration = min(max(MotionMonitor.safeHandheldShutterSeconds(for: activeLens), minDur), maxDur)
+        let tripodMounted = motion.isTripodMounted
+        let useAutoBiasOnTripod = exposureProgram.usesExposureBias
+
+        let batchSize = max(1, maxBatch)
+        let codec: AVVideoCodecType = photoOutput.availablePhotoCodecTypes.contains(.jpeg)
+            ? .jpeg
+            : (photoOutput.availablePhotoCodecTypes.first ?? .jpeg)
+        let processedFormat: [String: Any] = [AVVideoCodecKey: codec]
+        let captureSession = session
+
+        var collectedFrames: [InputSensorFrame] = []
+        var batchStart = 0
+
+        while batchStart < evOffsets.count {
+            if Task.isCancelled { break }
+            let batchEnd = min(batchStart + batchSize, evOffsets.count)
+            let batchOffsets = Array(evOffsets[batchStart..<batchEnd])
+
+            let label: String
+            if batchOffsets.count == 1, let onlyEV = batchOffsets.first {
+                label = String(format: "AEB %+.1f EV", onlyEV)
+            } else if let firstEV = batchOffsets.first, let lastEV = batchOffsets.last {
+                label = String(format: "AEB %+.1f…%+.1f EV", firstEV, lastEV)
+            } else {
+                label = "AEB"
+            }
+            activityState = .capturing(
+                currentFrame: batchStart + 1,
+                totalFrames: evOffsets.count,
+                label: label
+            )
+
+            let bracketedSettings: [AVCaptureBracketedStillImageSettings] = batchOffsets.map { ev in
+                if !tripodMounted {
+                    let computed = Self.computeHandheldBracketExposure(
+                        evOffset: ev,
+                        baseDuration: baseDuration,
+                        baseISO: baseISO,
+                        safeMaxDuration: safeMaxDuration,
+                        minTime: snapshot.minDuration,
+                        maxTime: snapshot.maxDuration,
+                        minISO: snapshot.minISO,
+                        maxISO: snapshot.maxISO
+                    )
+                    return AVCaptureManualExposureBracketedStillImageSettings.manualExposureSettings(
+                        exposureDuration: computed.duration,
+                        iso: computed.iso
+                    )
+                } else if useAutoBiasOnTripod {
+                    let clampedBias = min(max(ev, snapshot.minBias), snapshot.maxBias)
+                    return AVCaptureAutoExposureBracketedStillImageSettings.autoExposureSettings(
+                        exposureTargetBias: clampedBias
+                    )
+                } else {
+                    let computed = Self.computeTripodBracketExposure(
+                        evOffset: ev,
+                        baseDuration: baseDuration,
+                        baseISO: baseISO,
+                        minTime: snapshot.minDuration,
+                        maxTime: snapshot.maxDuration,
+                        minISO: snapshot.minISO,
+                        maxISO: snapshot.maxISO
+                    )
+                    return AVCaptureManualExposureBracketedStillImageSettings.manualExposureSettings(
+                        exposureDuration: computed.duration,
+                        iso: computed.iso
+                    )
+                }
+            }
+
+            let bracketSettings = AVCapturePhotoBracketSettings(
+                rawPixelFormatType: 0,
+                processedFormat: processedFormat,
+                bracketedSettings: bracketedSettings
+            )
+            bracketSettings.photoQualityPrioritization = .speed
+            if photoOutput.isLensStabilizationDuringBracketedCaptureSupported {
+                bracketSettings.isLensStabilizationEnabled = true
+            }
+
+            motion.resetBurstPeak()
+            let batchImages: [(evOffset: Float, image: CGImage)] = await withCheckedContinuation { continuation in
+                let delegate = BracketPhotoCaptureDelegate(evOffsets: batchOffsets, maxLongEdge: maxLongEdge) { results in
+                    continuation.resume(returning: results)
+                }
+                delegate.retainUntilFinished()
+                sessionQueue.async { [photoOutput] in
+                    guard captureSession.isRunning else {
+                        delegate.failImmediately()
+                        return
+                    }
+                    photoOutput.capturePhoto(with: bracketSettings, delegate: delegate)
+                }
+            }
+
+            let batchPeakDPS = motion.consumeBurstPeakDPS()
+            let shiftPrior = motion.samplePixelShiftPrior()
+            for item in batchImages {
+                collectedFrames.append(
+                    InputSensorFrame(
+                        image: item.image,
+                        evOffset: item.evOffset,
+                        gyroShiftPrior: shiftPrior,
+                        angularSpeedDPS: batchPeakDPS
+                    )
+                )
+            }
+
+            batchStart = batchEnd
+        }
+
+        return collectedFrames
+    }
+
+    private func readDeviceExposureSnapshot(device: AVCaptureDevice) async -> DeviceExposureSnapshot {
+        await withCheckedContinuation { (continuation: CheckedContinuation<DeviceExposureSnapshot, Never>) in
+            sessionQueue.async {
+                let fmt = device.activeFormat
+                let snap = DeviceExposureSnapshot(
+                    minDuration: fmt.minExposureDuration,
+                    maxDuration: fmt.maxExposureDuration,
+                    minISO: fmt.minISO,
+                    maxISO: fmt.maxISO,
+                    currentDurationSeconds: device.exposureDuration.seconds,
+                    currentISO: device.iso,
+                    minBias: device.minExposureTargetBias,
+                    maxBias: device.maxExposureTargetBias
+                )
+                continuation.resume(returning: snap)
+            }
+        }
+    }
+
+    /// 手持曝光包围参数计算：+EV 优先提升 ISO 至 maxISO 再放慢快门（严格保护安全快门）；-EV 优先缩短快门保持低 ISO 纯净度
+    private static func computeHandheldBracketExposure(
+        evOffset: Float,
+        baseDuration: Double,
+        baseISO: Float,
+        safeMaxDuration: Double,
+        minTime: CMTime,
+        maxTime: CMTime,
+        minISO: Float,
+        maxISO: Float
+    ) -> (duration: CMTime, iso: Float) {
+        let minDur = max(minTime.seconds, 1.0 / 100_000.0)
+        let maxDur = max(minDur, maxTime.seconds)
+        let evMultiplier = pow(2.0, Double(evOffset))
+        let exposureProduct = baseDuration * Double(baseISO) * evMultiplier
+
+        let finalDuration: Double
+        let finalISO: Float
+
+        if evOffset >= 0 {
+            let cappedDuration = min(max(min(baseDuration, safeMaxDuration), minDur), maxDur)
+            let isoNeeded = exposureProduct / cappedDuration
+            if isoNeeded <= Double(maxISO) {
+                finalDuration = cappedDuration
+                finalISO = min(max(Float(isoNeeded), minISO), maxISO)
+            } else {
+                finalISO = maxISO
+                finalDuration = min(max(exposureProduct / Double(maxISO), minDur), maxDur)
+            }
+        } else {
+            let shortenedDuration = baseDuration * evMultiplier
+            if shortenedDuration <= safeMaxDuration {
+                if shortenedDuration >= minDur {
+                    finalDuration = min(max(shortenedDuration, minDur), maxDur)
+                    finalISO = min(max(baseISO, minISO), maxISO)
+                } else {
+                    finalDuration = minDur
+                    finalISO = min(max(Float(exposureProduct / minDur), minISO), maxISO)
+                }
+            } else {
+                let cappedDuration = min(max(safeMaxDuration, minDur), maxDur)
+                let isoNeeded = exposureProduct / cappedDuration
+                if isoNeeded <= Double(maxISO) {
+                    finalDuration = cappedDuration
+                    finalISO = min(max(Float(isoNeeded), minISO), maxISO)
+                } else {
+                    finalISO = maxISO
+                    finalDuration = min(max(exposureProduct / Double(maxISO), minDur), maxDur)
+                }
+            }
+        }
+
+        let clampedTime = clampedExposureCMTime(seconds: finalDuration, minTime: minTime, maxTime: maxTime)
+        let clampedISO = min(max(finalISO, minISO), maxISO)
+        return (duration: clampedTime, iso: clampedISO)
+    }
+
+    /// 三脚架手动包围计算：固定低 ISO 优先调节快门时长换取最大动态范围
+    private static func computeTripodBracketExposure(
+        evOffset: Float,
+        baseDuration: Double,
+        baseISO: Float,
+        minTime: CMTime,
+        maxTime: CMTime,
+        minISO: Float,
+        maxISO: Float
+    ) -> (duration: CMTime, iso: Float) {
+        let minDur = max(minTime.seconds, 1.0 / 100_000.0)
+        let maxDur = max(minDur, maxTime.seconds)
+        let evMultiplier = pow(2.0, Double(evOffset))
+        let targetDuration = baseDuration * evMultiplier
+        let finalDuration: Double
+        let finalISO: Float
+
+        if targetDuration >= minDur && targetDuration <= maxDur {
+            finalDuration = targetDuration
+            finalISO = baseISO
+        } else {
+            finalDuration = min(max(targetDuration, minDur), maxDur)
+            let remainingFactor = targetDuration / max(finalDuration, minDur)
+            finalISO = min(max(Float(Double(baseISO) * remainingFactor), minISO), maxISO)
+        }
+
+        let clampedTime = clampedExposureCMTime(seconds: finalDuration, minTime: minTime, maxTime: maxTime)
+        return (duration: clampedTime, iso: min(max(finalISO, minISO), maxISO))
+    }
+
+    private static func clampedExposureCMTime(seconds: Double, minTime: CMTime, maxTime: CMTime) -> CMTime {
+        let safeSeconds = seconds.isFinite && seconds > 0 ? seconds : minTime.seconds
+        let candidate = CMTimeMakeWithSeconds(safeSeconds, preferredTimescale: 1_000_000_000)
+        if CMTimeCompare(candidate, minTime) < 0 { return minTime }
+        if CMTimeCompare(candidate, maxTime) > 0 { return maxTime }
+        return candidate
+    }
+
+    private static func safeProcessedQualityPrioritization(
+        desired: AVCapturePhotoOutput.QualityPrioritization,
+        maxSupported: AVCapturePhotoOutput.QualityPrioritization
+    ) -> AVCapturePhotoOutput.QualityPrioritization {
+        desired.rawValue <= maxSupported.rawValue ? desired : maxSupported
+    }
+
+    nonisolated fileprivate static func decodeUprightCGImage(from data: Data, maxLongEdge: Int) -> CGImage? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxLongEdge,
+            kCGImageSourceShouldCacheImmediately: true
+        ]
+        return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
     }
 
     // MARK: - 真机 AVCaptureSession 配置与物理镜头硬锁定
@@ -673,6 +1179,9 @@ public final class CameraController: NSObject {
             }
             if pOut.isDepthDataDeliverySupported {
                 pOut.isDepthDataDeliveryEnabled = true
+            }
+            if let photoConn = pOut.connection(with: .video), photoConn.isVideoRotationAngleSupported(90) {
+                photoConn.videoRotationAngle = 90
             }
 
             vOut.alwaysDiscardsLateVideoFrames = true
@@ -739,6 +1248,7 @@ public final class CameraController: NSObject {
         let zoomFactor: CGFloat = (lens == .sensorCrop48) ? min(2.0, target.maxAvailableVideoZoomFactor) : 1.0
         currentDevice = target
         let captureSession = session
+        let pOut = photoOutput
         let vOut = videoOutput
 
         sessionQueue.async { [weak self] in
@@ -751,6 +1261,9 @@ public final class CameraController: NSObject {
             }
             if let conn = vOut.connection(with: .video), conn.isVideoRotationAngleSupported(90) {
                 conn.videoRotationAngle = 90
+            }
+            if let photoConn = pOut.connection(with: .video), photoConn.isVideoRotationAngleSupported(90) {
+                photoConn.videoRotationAngle = 90
             }
             captureSession.commitConfiguration()
             do {
@@ -1212,15 +1725,46 @@ private final class VideoPipelineState: @unchecked Sendable {
     }
 }
 
+// MARK: - 一次性 Continuation 线程安全闸门（用于对焦马达到位超时保护）
+
+private final class ContinuationGate: @unchecked Sendable {
+    private let lock: NSLock = NSLock()
+    private var continuation: CheckedContinuation<Void, Never>?
+
+    internal init(continuation: CheckedContinuation<Void, Never>) {
+        self.continuation = continuation
+    }
+
+    internal func resumeOnce() {
+        lock.lock()
+        let cont = continuation
+        continuation = nil
+        lock.unlock()
+        cont?.resume()
+    }
+}
+
 // MARK: - 单次 RAW DNG 拍照回调封装
 
-private final class SingleRawPhotoCaptureDelegate: NSObject, AVCapturePhotoCaptureDelegate {
-    private let completion: (CameraController.HardwareRawCaptureResult?) -> Void
-    private var didFinish: Bool = false
+private final class SingleRawPhotoCaptureDelegate: NSObject, AVCapturePhotoCaptureDelegate, @unchecked Sendable {
+    private let lock: NSLock = NSLock()
+    private let completion: @Sendable (CameraController.HardwareRawCaptureResult?) -> Void
+    private var didDeliver: Bool = false
+    private var retainedSelf: SingleRawPhotoCaptureDelegate?
 
-    internal init(completion: @escaping (CameraController.HardwareRawCaptureResult?) -> Void) {
+    internal init(completion: @escaping @Sendable (CameraController.HardwareRawCaptureResult?) -> Void) {
         self.completion = completion
         super.init()
+    }
+
+    internal func retainUntilFinished() {
+        lock.lock()
+        retainedSelf = self
+        lock.unlock()
+    }
+
+    internal func failImmediately() {
+        deliver(result: nil, releaseSelf: true)
     }
 
     internal func photoOutput(
@@ -1228,9 +1772,7 @@ private final class SingleRawPhotoCaptureDelegate: NSObject, AVCapturePhotoCaptu
         didFinishProcessingPhoto photo: AVCapturePhoto,
         error: Error?
     ) {
-        guard !didFinish else { return }
         guard error == nil, photo.isRawPhoto, let dngData = photo.fileDataRepresentation() else { return }
-        didFinish = true
 
         let dims = photo.resolvedSettings.photoDimensions
         var depthBmp: TIFFCodec.Bitmap?
@@ -1239,13 +1781,14 @@ private final class SingleRawPhotoCaptureDelegate: NSObject, AVCapturePhotoCaptu
             depthBmp = Self.depthBufferTo16BitBitmap(converted.depthDataMap)
         }
 
-        completion(
-            CameraController.HardwareRawCaptureResult(
+        deliver(
+            result: CameraController.HardwareRawCaptureResult(
                 dngData: dngData,
                 width: Int(dims.width),
                 height: Int(dims.height),
                 depthBitmap: depthBmp
-            )
+            ),
+            releaseSelf: false
         )
     }
 
@@ -1254,9 +1797,22 @@ private final class SingleRawPhotoCaptureDelegate: NSObject, AVCapturePhotoCaptu
         didFinishCaptureFor resolvedSettings: AVCaptureResolvedPhotoSettings,
         error: Error?
     ) {
-        if !didFinish {
-            didFinish = true
-            completion(nil)
+        deliver(result: nil, releaseSelf: true)
+    }
+
+    private func deliver(result: CameraController.HardwareRawCaptureResult?, releaseSelf: Bool) {
+        lock.lock()
+        let shouldCall = !didDeliver
+        if shouldCall {
+            didDeliver = true
+        }
+        let cb = completion
+        if releaseSelf {
+            retainedSelf = nil
+        }
+        lock.unlock()
+        if shouldCall {
+            cb(result)
         }
     }
 
@@ -1287,5 +1843,161 @@ private final class SingleRawPhotoCaptureDelegate: NSObject, AVCapturePhotoCaptu
             }
         }
         return bmp
+    }
+}
+
+// MARK: - 单次全分辨率防抖静态拍照回调封装
+
+private final class SingleProcessedPhotoCaptureDelegate: NSObject, AVCapturePhotoCaptureDelegate, @unchecked Sendable {
+    private let lock: NSLock = NSLock()
+    private let maxLongEdge: Int
+    private let completion: @Sendable (CGImage?) -> Void
+    private var didDeliver: Bool = false
+    private var retainedSelf: SingleProcessedPhotoCaptureDelegate?
+
+    internal init(maxLongEdge: Int, completion: @escaping @Sendable (CGImage?) -> Void) {
+        self.maxLongEdge = maxLongEdge
+        self.completion = completion
+        super.init()
+    }
+
+    internal func retainUntilFinished() {
+        lock.lock()
+        retainedSelf = self
+        lock.unlock()
+    }
+
+    internal func failImmediately() {
+        deliver(image: nil, releaseSelf: true)
+    }
+
+    internal func photoOutput(
+        _ output: AVCapturePhotoOutput,
+        didFinishProcessingPhoto photo: AVCapturePhoto,
+        error: Error?
+    ) {
+        guard error == nil,
+              let data = photo.fileDataRepresentation(),
+              let cgImage = CameraController.decodeUprightCGImage(from: data, maxLongEdge: maxLongEdge) else {
+            return
+        }
+        deliver(image: cgImage, releaseSelf: false)
+    }
+
+    internal func photoOutput(
+        _ output: AVCapturePhotoOutput,
+        didFinishCaptureFor resolvedSettings: AVCaptureResolvedPhotoSettings,
+        error: Error?
+    ) {
+        deliver(image: nil, releaseSelf: true)
+    }
+
+    private func deliver(image: CGImage?, releaseSelf: Bool) {
+        lock.lock()
+        let shouldCall = !didDeliver
+        if shouldCall {
+            didDeliver = true
+        }
+        let cb = completion
+        if releaseSelf {
+            retainedSelf = nil
+        }
+        lock.unlock()
+        if shouldCall {
+            cb(image)
+        }
+    }
+}
+
+// MARK: - 硬件曝光包围连拍回调封装
+
+private final class BracketPhotoCaptureDelegate: NSObject, AVCapturePhotoCaptureDelegate, @unchecked Sendable {
+    private let lock: NSLock = NSLock()
+    private let evOffsets: [Float]
+    private let maxLongEdge: Int
+    private let completion: @Sendable ([(evOffset: Float, image: CGImage)]) -> Void
+    private var imagesByIndex: [CGImage?]
+    private var fallbackCursor: Int = 0
+    private var didFinish: Bool = false
+    private var retainedSelf: BracketPhotoCaptureDelegate?
+
+    internal init(
+        evOffsets: [Float],
+        maxLongEdge: Int,
+        completion: @escaping @Sendable ([(evOffset: Float, image: CGImage)]) -> Void
+    ) {
+        self.evOffsets = evOffsets
+        self.maxLongEdge = maxLongEdge
+        self.completion = completion
+        self.imagesByIndex = [CGImage?](repeating: nil, count: evOffsets.count)
+        super.init()
+    }
+
+    internal func retainUntilFinished() {
+        lock.lock()
+        retainedSelf = self
+        lock.unlock()
+    }
+
+    internal func failImmediately() {
+        finish()
+    }
+
+    internal func photoOutput(
+        _ output: AVCapturePhotoOutput,
+        didFinishProcessingPhoto photo: AVCapturePhoto,
+        error: Error?
+    ) {
+        guard error == nil,
+              let data = photo.fileDataRepresentation(),
+              let cgImage = CameraController.decodeUprightCGImage(from: data, maxLongEdge: maxLongEdge) else {
+            return
+        }
+
+        lock.lock()
+        if !didFinish && !evOffsets.isEmpty {
+            let seqIdx = photo.sequenceCount - 1
+            if seqIdx >= 0 && seqIdx < imagesByIndex.count && imagesByIndex[seqIdx] == nil {
+                imagesByIndex[seqIdx] = cgImage
+            } else if fallbackCursor < imagesByIndex.count {
+                while fallbackCursor < imagesByIndex.count && imagesByIndex[fallbackCursor] != nil {
+                    fallbackCursor += 1
+                }
+                if fallbackCursor < imagesByIndex.count {
+                    imagesByIndex[fallbackCursor] = cgImage
+                    fallbackCursor += 1
+                }
+            }
+        }
+        lock.unlock()
+    }
+
+    internal func photoOutput(
+        _ output: AVCapturePhotoOutput,
+        didFinishCaptureFor resolvedSettings: AVCaptureResolvedPhotoSettings,
+        error: Error?
+    ) {
+        finish()
+    }
+
+    private func finish() {
+        lock.lock()
+        if didFinish {
+            retainedSelf = nil
+            lock.unlock()
+            return
+        }
+        didFinish = true
+        var ordered: [(evOffset: Float, image: CGImage)] = []
+        ordered.reserveCapacity(evOffsets.count)
+        for idx in 0..<evOffsets.count {
+            if let img = imagesByIndex[idx] {
+                ordered.append((evOffset: evOffsets[idx], image: img))
+            }
+        }
+        let cb = completion
+        retainedSelf = nil
+        lock.unlock()
+        cb(ordered)
     }
 }
